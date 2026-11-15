@@ -449,37 +449,66 @@ async function logServiceEvent(
   }
 }
 
+// Helper: Strip any trailing -RS / -RS2 / -RS-RS suffixes to get the base order / receipt ID
+function getBaseOrderNumber(orderNumber: string | undefined | null): string {
+  if (!orderNumber) return '';
+  return String(orderNumber).trim().replace(/(?:-RS\d*)+$/i, '').trim();
+}
+
 // Helper: Mark an order fulfilled in `Shipping` and `orderstatus` using MySQL syntax
 async function markOrderFulfilledInMysql(
   pool: mysql.Pool,
-  order: { id: string; orderNumber: string; transactionId?: string }
+  order: { id: string; orderNumber: string; transactionId?: string; reshippedFromOrderNumber?: string }
 ): Promise<void> {
   const numericId = parseInt(order.id, 10);
   if (!isNaN(numericId) && numericId > 0) {
-    await pool.execute('UPDATE Shipping SET Fulfilled = NOW() WHERE Id = ?', [numericId]);
-  } else {
-    await pool.execute('UPDATE Shipping SET Fulfilled = NOW() WHERE OrderNumber = ? OR receiptID = ?', [
-      order.orderNumber,
-      order.orderNumber,
-    ]);
+    await pool.execute('UPDATE Shipping SET Fulfilled = IFNULL(Fulfilled, NOW()), status = \'shipped\' WHERE Id = ?', [numericId]);
+  } else if (order.orderNumber) {
+    await pool.execute(
+      'UPDATE Shipping SET Fulfilled = IFNULL(Fulfilled, NOW()), status = \'shipped\' WHERE OrderNumber = ? OR receiptID = ?',
+      [order.orderNumber, order.orderNumber]
+    );
+  }
+
+  const baseOrderNum = getBaseOrderNumber(order.reshippedFromOrderNumber || order.orderNumber);
+  if (baseOrderNum && baseOrderNum !== order.orderNumber) {
+    try {
+      await pool.execute(
+        `UPDATE Shipping
+         SET status = 'shipped',
+             Fulfilled = IFNULL(Fulfilled, NOW()),
+             shippingDate = CASE WHEN shippingDate IS NULL OR YEAR(shippingDate) <= 1970 THEN NOW() ELSE shippingDate END
+         WHERE (OrderNumber = ? OR receiptID = ?)
+           AND (Fulfilled IS NULL OR LOWER(TRIM(IFNULL(status, ''))) != 'shipped')`,
+        [baseOrderNum, baseOrderNum]
+      );
+    } catch (baseErr: any) {
+      console.warn('[MySQL] Notice closing base order in Shipping:', baseErr?.message || baseErr);
+    }
   }
 
   const transactionId = (order as any).transactionId || order.orderNumber;
-  if (transactionId) {
-    try {
+  try {
+    if (transactionId) {
       await pool.execute(
         "UPDATE orderstatus SET Status = 'Shipped', UpdatedAt = NOW() WHERE TransactionID = ?",
         [transactionId]
       );
-      if (order.orderNumber) {
-        await pool.execute(
-          "UPDATE orderstatus SET Status = 'Shipped', UpdatedAt = NOW() WHERE ReceiptID = ?",
-          [order.orderNumber]
-        );
-      }
-    } catch (err: any) {
-      console.warn('[MySQL] Notice updating orderstatus:', err?.message || err);
     }
+    if (order.orderNumber) {
+      await pool.execute(
+        "UPDATE orderstatus SET Status = 'Shipped', UpdatedAt = NOW() WHERE ReceiptID = ?",
+        [order.orderNumber]
+      );
+    }
+    if (baseOrderNum && baseOrderNum !== order.orderNumber) {
+      await pool.execute(
+        "UPDATE orderstatus SET Status = 'Shipped', UpdatedAt = NOW() WHERE ReceiptID = ? OR TransactionID = ?",
+        [baseOrderNum, baseOrderNum]
+      );
+    }
+  } catch (err: any) {
+    console.warn('[MySQL] Notice updating orderstatus:', err?.message || err);
   }
 }
 
@@ -1589,6 +1618,11 @@ async function saveOrderToMssqlPool(pool: mysql.Pool, order: ShippingOrder) {
       );
 
       if (receiptRows.length > 0) {
+        const matchedRowId = Number(receiptRows[0].Id);
+        if (!isNaN(matchedRowId) && matchedRowId > 0) {
+          order.id = String(matchedRowId);
+          order.labelUrl = `/api/orders/${order.id}/label.pdf`;
+        }
         await pool.execute(
           `UPDATE ${tableName} SET
             \`Name\` = ?,
@@ -1630,7 +1664,7 @@ async function saveOrderToMssqlPool(pool: mysql.Pool, order: ShippingOrder) {
           ]
         );
       } else {
-        await pool.execute(
+        const [insertResult] = await pool.execute<mysql.ResultSetHeader>(
           `INSERT INTO ${tableName} (
             \`TransactionId\`, \`Name\`, \`Street1\`, \`Street2\`, \`City\`, \`State\`, \`Zip\`, \`Country\`,
             \`OrderNumber\`, \`CreateDate\`, \`Override\`, \`Fulfilled\`,
@@ -1648,6 +1682,10 @@ async function saveOrderToMssqlPool(pool: mysql.Pool, order: ShippingOrder) {
             totalWeightVal, boxVal, easypostShipmentIdVal, marketplaceNotifiedVal,
           ]
         );
+        if (insertResult && insertResult.insertId) {
+          order.id = String(insertResult.insertId);
+          order.labelUrl = `/api/orders/${order.id}/label.pdf`;
+        }
       }
     }
 
@@ -5636,23 +5674,87 @@ app.get('/api/orders/batch-labels.pdf', async (req, res) => {
 });
 
 // Re-Ship Order Handler Endpoint
-app.post('/api/orders/:id/reship', (req, res) => {
+app.post('/api/orders/:id/reship', async (req, res) => {
   const { id } = req.params;
   const { reason } = req.body;
 
-  const originalOrder = db.orders.find((o) => o.id === id);
+  const pool = await getMssqlPool();
+  const tableName = getShippingTableName();
+
+  let originalOrder = db.orders.find((o) => o.id === id || o.orderNumber === id);
+  if (!originalOrder && pool) {
+    try {
+      const numericId = parseInt(id, 10);
+      const [rows] = await pool.execute<mysql.RowDataPacket[]>(
+        `SELECT * FROM ${tableName} WHERE \`Id\` = ? OR \`receiptID\` = ? OR \`OrderNumber\` = ? LIMIT 1`,
+        [!isNaN(numericId) ? numericId : -1, id, id]
+      );
+      if (rows && rows.length > 0) {
+        originalOrder = mapDbRowToShippingOrder(rows[0], tableName);
+      }
+    } catch (lookupErr) {
+      console.warn('[MySQL] Notice looking up original order for reship:', lookupErr);
+    }
+  }
+
   if (!originalOrder) {
     return res.status(404).json({ error: 'Original order not found.' });
   }
 
-  // Create new replacement order
-  const newOrderNumber = `${originalOrder.orderNumber}-RS`;
+  // Strip any existing -RS / -RS2 / -RS-RS suffixes so we always build from the base order number
+  const baseOrderNumber = getBaseOrderNumber(originalOrder.orderNumber) || originalOrder.orderNumber;
+
+  // Gather existing order numbers in memory and in MySQL to generate a non-colliding -RS suffix
+  const existingNumbers = new Set<string>(
+    db.orders.map((o) => String(o.orderNumber || '').trim().toUpperCase())
+  );
+
+  if (pool) {
+    try {
+      const [existingRows] = await pool.execute<mysql.RowDataPacket[]>(
+        `SELECT \`OrderNumber\`, \`receiptID\` FROM ${tableName} WHERE \`OrderNumber\` LIKE ? OR \`receiptID\` LIKE ?`,
+        [`${baseOrderNumber}%`, `${baseOrderNumber}%`]
+      );
+      for (const r of existingRows) {
+        if (r.OrderNumber) existingNumbers.add(String(r.OrderNumber).trim().toUpperCase());
+        if (r.receiptID) existingNumbers.add(String(r.receiptID).trim().toUpperCase());
+      }
+    } catch (err) {
+      console.warn('[MySQL] Notice checking existing -RS suffixes:', err);
+    }
+  }
+
+  let newOrderNumber = `${baseOrderNumber}-RS`;
+  let suffixIndex = 2;
+  while (existingNumbers.has(newOrderNumber.toUpperCase())) {
+    newOrderNumber = `${baseOrderNumber}-RS${suffixIndex}`;
+    suffixIndex++;
+  }
+
+  // Ensure the original order is marked shipped/fulfilled so it does not remain open in the active dashboard
+  if (originalOrder.status !== 'shipped') {
+    originalOrder.status = 'shipped';
+    originalOrder.dbStatus = 'shipped';
+    originalOrder.shippingStatus = 'shipped';
+    if (!originalOrder.shippingDate) {
+      originalOrder.shippingDate = new Date().toISOString();
+    }
+  }
+  if (pool) {
+    await markOrderFulfilledInMysql(pool, {
+      id: originalOrder.id,
+      orderNumber: originalOrder.orderNumber,
+      transactionId: (originalOrder as any).transactionId,
+      reshippedFromOrderNumber: baseOrderNumber,
+    });
+  }
 
   const replacementOrder: ShippingOrder = {
     id: `ord_${Date.now()}`,
     orderNumber: newOrderNumber,
     recipientName: originalOrder.recipientName,
     company: originalOrder.company,
+    marketplace: originalOrder.marketplace || 'Web App',
     street1: originalOrder.street1,
     street2: originalOrder.street2,
     city: originalOrder.city,
@@ -5663,33 +5765,36 @@ app.post('/api/orders/:id/reship', (req, res) => {
     email: originalOrder.email,
     orderDate: new Date().toISOString(),
     status: 'ready_to_ship',
-    dbStatus: 'New',
-    shippingStatus: 'New',
+    dbStatus: 'Complete',
+    shippingStatus: 'Complete',
     boxId: originalOrder.boxId,
     boxName: originalOrder.boxName,
-    items: originalOrder.items.map((i) => ({ ...i, name: `[REPLACEMENT] ${i.name}` })),
+    carrier: originalOrder.carrier,
+    serviceLevel: originalOrder.serviceLevel,
+    items: originalOrder.items.map((i) => ({
+      ...i,
+      name: i.name.startsWith('[REPLACEMENT]') ? i.name : `[REPLACEMENT] ${i.name}`,
+    })),
     weightOz: originalOrder.weightOz,
     declaredValue: originalOrder.declaredValue,
     addressValidated: true,
-    addressNotes: `Address copied from original order ${originalOrder.orderNumber}`,
+    addressNotes: `Address copied from original order ${baseOrderNumber}`,
     isReshipment: true,
-    reshippedFromOrderNumber: originalOrder.orderNumber,
+    reshippedFromOrderNumber: baseOrderNumber,
     reshipReason: reason || 'Replacement for lost or damaged shipment',
-    marketplacenotified: 'No',
+    marketplacenotified: 'Yes',
   };
+
+  // Sync to MySQL immediately so replacementOrder.id gets the real database Id
+  if (pool) {
+    await saveOrderToMssqlPool(pool, replacementOrder);
+  }
 
   db.orders.unshift(replacementOrder);
 
-  // Sync to MS SQL Server
-  getMssqlPool().then((pool) => {
-    if (pool) {
-      saveOrderToMssqlPool(pool, replacementOrder);
-    }
-  });
-
   res.status(201).json({
     success: true,
-    message: `Created reshipment order ${newOrderNumber} based on ${originalOrder.orderNumber}.`,
+    message: `Created reshipment order ${newOrderNumber} based on ${baseOrderNumber}.`,
     order: replacementOrder,
   });
 });
