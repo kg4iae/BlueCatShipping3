@@ -1531,7 +1531,7 @@ async function saveOrderToMssqlPool(pool: mysql.Pool, order: ShippingOrder) {
     const emailVal = order.email || '';
     const createdAtVal = new Date(order.orderDate);
     const orderDetailsString = (order.items && order.items.length > 0)
-      ? order.items.map((i) => `${i.quantity}, ${i.name}, ${i.itemType || ''}, ${i.color || ''}`).join(' | ')
+      ? order.items.map((i) => `${i.name}~${i.itemType || ''}~${i.color || ''}~${i.quantity}`).join('|')
       : null;
     const receiptIdVal = order.orderNumber;
     const transactionIdVal = (order as any).transactionId || order.orderNumber;
@@ -1723,9 +1723,8 @@ async function saveOrderToMssqlPool(pool: mysql.Pool, order: ShippingOrder) {
 }
 
 // Robust parser for OrderDetails string
-// Format: Quantity, Item Name, Item Type, Color
-// Each row delimited with |
-// Blank Item Type appears as ",," (e.g., "1, Item Name,, Color")
+// Format: Item Name~Item Type~Color~Quantity (or Quantity~Item Name~Item Type~Color)
+// Each row delimited with |, and fields within a row delimited with ~ (with fallback to , for historical rows)
 function parseOrderDetailsString(rawDetails: string | null | undefined): { items: OrderItem[]; parseError?: string } {
   if (!rawDetails || typeof rawDetails !== 'string' || !rawDetails.trim()) {
     return {
@@ -1771,7 +1770,8 @@ function parseOrderDetailsString(rawDetails: string | null | undefined): { items
 
   for (let idx = 0; idx < rows.length; idx++) {
     const rowStr = rows[idx];
-    const parts = rowStr.split(',').map((p) => p.trim());
+    const delimiter = rowStr.includes('~') ? '~' : ',';
+    const parts = rowStr.split(delimiter).map((p) => p.trim());
 
     if (parts.length === 0) continue;
 
@@ -1780,8 +1780,8 @@ function parseOrderDetailsString(rawDetails: string | null | undefined): { items
     let itemType = '';
     let color = '';
 
-    const firstNumMatch = parts[0].match(/^(\d+)/);
-    if (firstNumMatch) {
+    const firstNumMatch = parts[0].match(/^(\d+)$/);
+    if (firstNumMatch && parts.length > 1) {
       qty = parseInt(firstNumMatch[1], 10) || 1;
       itemName = parts[1] || `Item ${idx + 1}`;
       itemType = parts[2] || '';
@@ -1796,14 +1796,14 @@ function parseOrderDetailsString(rawDetails: string | null | undefined): { items
       } else if (parts.length === 3) {
         itemType = parts[1];
         const lastNum = parseInt(parts[2], 10);
-        if (!isNaN(lastNum)) {
+        if (/^\d+$/.test(parts[2]) && !isNaN(lastNum)) {
           qty = lastNum;
         } else {
           color = parts[2];
         }
       } else if (parts.length === 2) {
         const lastNum = parseInt(parts[1], 10);
-        if (!isNaN(lastNum)) {
+        if (/^\d+$/.test(parts[1]) && !isNaN(lastNum)) {
           qty = lastNum;
         } else {
           itemType = parts[1];
