@@ -150,9 +150,14 @@ export const Dashboard: React.FC<DashboardProps> = ({
     setIsSyncing(false);
   };
 
+  const isCancelledOrder = (o: ShippingOrder) => {
+    const raw = (o.dbStatus || o.shippingStatus || o.status || '').toString().trim().toLowerCase();
+    return o.status === 'cancelled' || raw === 'cancelled' || raw === 'canceled';
+  };
+
   // Filter orders
   const filteredOrders = orders.filter((order) => {
-    if (order.status === 'shipped') return false; // Shipped orders moved to Search & History view
+    if (order.status === 'shipped' || isCancelledOrder(order)) return false; // Shipped & cancelled orders moved to Search & History view
 
     if (statusFilter !== 'all') {
       if (statusFilter === 'ready_to_ship') {
@@ -237,10 +242,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
   };
 
   // Status Counts
-  const pendingCount = orders.filter((o) => o.status === 'pending_validation').length;
-  const errorCount = orders.filter((o) => o.status === 'address_error').length;
-  const readyCount = orders.filter((o) => {
-    if (o.status === 'shipped') return false;
+  const activeQueueOrders = orders.filter((o) => o.status !== 'shipped' && !isCancelledOrder(o));
+  const pendingCount = activeQueueOrders.filter((o) => o.status === 'pending_validation').length;
+  const errorCount = activeQueueOrders.filter((o) => o.status === 'address_error').length;
+  const readyCount = activeQueueOrders.filter((o) => {
     const orderStatus = (o.dbStatus || o.shippingStatus || o.status || '').toString().trim().toLowerCase();
     return orderStatus === 'complete' || orderStatus === 'completed' || orderStatus === 'assembly';
   }).length;
@@ -252,7 +257,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
         <div className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-sm flex items-center justify-between">
           <div>
             <p className="text-xs text-slate-500 uppercase font-bold tracking-wider mb-1">Orders in Queue</p>
-            <h3 className="text-2xl font-bold text-slate-900">{orders.filter((o) => o.status !== 'shipped').length} Active</h3>
+            <h3 className="text-2xl font-bold text-slate-900">{activeQueueOrders.length} Active</h3>
             <p className="text-[11px] text-slate-500 mt-0.5">Synced from MS SQL database</p>
           </div>
           <div className="w-10 h-10 bg-indigo-50 border border-indigo-100 rounded-lg flex items-center justify-center text-indigo-600">

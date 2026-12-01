@@ -737,14 +737,18 @@ export default function App() {
     );
   }
 
-  const pendingCount = orders.filter((o) => o.status === 'pending_validation').length;
-  const errorCount = orders.filter((o) => o.status === 'address_error').length;
+  const isCancelledOrder = (o: ShippingOrder) => {
+    const s = (o.dbStatus || o.shippingStatus || o.status || '').toString().trim().toLowerCase();
+    return o.status === 'cancelled' || s === 'cancelled' || s === 'canceled';
+  };
+  const pendingCount = orders.filter((o) => o.status === 'pending_validation' && !isCancelledOrder(o)).length;
+  const errorCount = orders.filter((o) => o.status === 'address_error' && !isCancelledOrder(o)).length;
   const readyCount = orders.filter((o) => {
-    if (o.status === 'shipped') return false;
+    if (o.status === 'shipped' || isCancelledOrder(o)) return false;
     const orderStatus = (o.dbStatus || o.shippingStatus || o.status || '').toString().trim().toLowerCase();
     return orderStatus === 'complete' || orderStatus === 'completed' || orderStatus === 'assembly';
   }).length;
-  const shippedOrders = orders.filter((o) => o.status === 'shipped');
+  const shippedOrders = orders.filter((o) => o.status === 'shipped' || isCancelledOrder(o));
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col font-sans selection:bg-indigo-600 selection:text-white">

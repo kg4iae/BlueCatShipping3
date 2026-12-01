@@ -1540,9 +1540,13 @@ async function saveOrderToMssqlPool(pool: mysql.Pool, order: ShippingOrder) {
     const trackingNumberVal = order.trackingNumber || null;
 
     const rawOrderDbStatus = (order.dbStatus || order.shippingStatus || '').toString().trim();
+    const rawOrderDbStatusLower = rawOrderDbStatus.toLowerCase();
     let mysqlStatus = 'New';
-    const isFulfilled = order.status === 'shipped' || Boolean(order.trackingNumber && String(order.trackingNumber).trim() !== '');
-    if (isFulfilled) {
+    const isCancelled = order.status === 'cancelled' || rawOrderDbStatusLower === 'cancelled' || rawOrderDbStatusLower === 'canceled';
+    const isFulfilled = !isCancelled && (order.status === 'shipped' || Boolean(order.trackingNumber && String(order.trackingNumber).trim() !== ''));
+    if (isCancelled) {
+      mysqlStatus = 'Cancelled';
+    } else if (isFulfilled) {
       mysqlStatus = 'shipped';
     } else if (rawOrderDbStatus) {
       mysqlStatus = rawOrderDbStatus;
@@ -1889,10 +1893,12 @@ function mapDbRowToShippingOrder(row: any, tableName: string, externalItems?: Or
 
   const validStatuses: OrderStatus[] = ['pending_validation', 'address_error', 'ready_to_ship', 'shipped', 'cancelled'];
   let statusVal: OrderStatus = 'pending_validation';
-  if (isFulfilled || rawStatusLower === 'shipped' || hasTracking) {
+  if (rawStatusLower === 'cancelled' || rawStatusLower === 'canceled') {
+    statusVal = 'cancelled';
+  } else if (isFulfilled || rawStatusLower === 'shipped' || hasTracking) {
     statusVal = 'shipped';
-  } else if (rawStatus && validStatuses.includes(rawStatus as OrderStatus)) {
-    statusVal = rawStatus as OrderStatus;
+  } else if (rawStatusLower && validStatuses.includes(rawStatusLower as OrderStatus)) {
+    statusVal = rawStatusLower as OrderStatus;
   } else if (rawStatusLower === 'complete' || rawStatusLower === 'completed' || rawStatusLower === 'new' || !rawStatusLower) {
     statusVal = 'ready_to_ship';
   }
@@ -2081,7 +2087,7 @@ async function fetchOrdersFromMssql(): Promise<ShippingOrder[] | null> {
         CASE WHEN \`LabelData\` IS NOT NULL AND OCTET_LENGTH(\`LabelData\`) > 0 THEN 1 ELSE 0 END AS \`hasLabel\`
       FROM ${tableName}
       WHERE \`Fulfilled\` IS NULL
-        AND (\`status\` IS NULL OR LOWER(TRIM(\`status\`)) != 'shipped')
+        AND (\`status\` IS NULL OR LOWER(TRIM(\`status\`)) NOT IN ('shipped', 'cancelled', 'canceled'))
         AND (\`trackingNumber\` IS NULL OR TRIM(\`trackingNumber\`) = '')
       ORDER BY IFNULL(\`createdAt\`, \`CreateDate\`) ASC, \`Id\` DESC
     `);
@@ -2132,7 +2138,7 @@ async function fetchOrdersFromMssql(): Promise<ShippingOrder[] | null> {
         \`TotalWeight\`, \`box\`, \`easypostShipmentId\`, \`marketplacenotified\`,
         CASE WHEN \`LabelData\` IS NOT NULL AND OCTET_LENGTH(\`LabelData\`) > 0 THEN 1 ELSE 0 END AS \`hasLabel\`
       FROM ${tableName}
-      WHERE (\`Fulfilled\` IS NOT NULL OR LOWER(TRIM(IFNULL(\`status\`, ''))) = 'shipped' OR (\`trackingNumber\` IS NOT NULL AND TRIM(\`trackingNumber\`) != ''))
+      WHERE (\`Fulfilled\` IS NOT NULL OR LOWER(TRIM(IFNULL(\`status\`, ''))) IN ('shipped', 'cancelled', 'canceled') OR (\`trackingNumber\` IS NOT NULL AND TRIM(\`trackingNumber\`) != ''))
       ORDER BY IFNULL(\`Fulfilled\`, IFNULL(\`shippingDate\`, IFNULL(\`createdAt\`, \`CreateDate\`))) DESC, \`Id\` DESC
       LIMIT 20 OFFSET 0
     `);
@@ -2141,7 +2147,7 @@ async function fetchOrdersFromMssql(): Promise<ShippingOrder[] | null> {
     const [countRows] = await pool.query<mysql.RowDataPacket[]>(`
       SELECT COUNT(*) AS totalShippedCount
       FROM ${tableName}
-      WHERE (\`Fulfilled\` IS NOT NULL OR LOWER(TRIM(IFNULL(\`status\`, ''))) = 'shipped' OR (\`trackingNumber\` IS NOT NULL AND TRIM(\`trackingNumber\`) != ''))
+      WHERE (\`Fulfilled\` IS NOT NULL OR LOWER(TRIM(IFNULL(\`status\`, ''))) IN ('shipped', 'cancelled', 'canceled') OR (\`trackingNumber\` IS NOT NULL AND TRIM(\`trackingNumber\`) != ''))
     `);
     const totalShippedCount = Number(countRows[0]?.totalShippedCount) ?? shippedRows.length;
 
@@ -2193,7 +2199,7 @@ async function fetchShippedOrdersFromMssql(options: {
     const offset = (page - 1) * limit;
 
     const whereClauses = [
-      "(`Fulfilled` IS NOT NULL OR `status` = 'shipped' OR (`trackingNumber` IS NOT NULL AND TRIM(`trackingNumber`) != ''))",
+      "(`Fulfilled` IS NOT NULL OR LOWER(TRIM(IFNULL(`status`, ''))) IN ('shipped', 'cancelled', 'canceled') OR (`trackingNumber` IS NOT NULL AND TRIM(`trackingNumber`) != ''))",
     ];
     const params: any[] = [];
 
@@ -3372,9 +3378,10 @@ app.get('/api/orders', async (req, res) => {
   let result = [...db.orders];
 
   if (shippedOnly === 'true') {
-    result = result.filter((o) => o.status === 'shipped');
+    result = result.filter((o) => o.status === 'shipped' || o.status === 'cancelled');
   } else if (status === 'ready_to_ship') {
     result = result.filter((o) => {
+      if (o.status === 'cancelled') return false;
       const dbStatusLower = (o.dbStatus || o.shippingStatus || o.status || '').toString().trim().toLowerCase();
       return dbStatusLower === 'complete' || dbStatusLower === 'completed' || dbStatusLower === 'assembly';
     });
@@ -3615,7 +3622,7 @@ app.get('/api/shipments/unfulfilled', async (req, res) => {
         `SELECT Id, TransactionId, Name, Street1, Street2, City, State, Zip, Country, email, OrderNumber, CreateDate, Override, Service, Fulfilled
          FROM Shipping
          WHERE Fulfilled IS NULL
-           AND (status IS NULL OR LOWER(TRIM(status)) != 'shipped')
+           AND (status IS NULL OR LOWER(TRIM(status)) NOT IN ('shipped', 'cancelled', 'canceled'))
            AND (trackingNumber IS NULL OR TRIM(trackingNumber) = '')
          ORDER BY CreateDate ASC`
       );
@@ -3625,7 +3632,7 @@ app.get('/api/shipments/unfulfilled', async (req, res) => {
       return res.status(500).json({ error: err.message || 'Database query error' });
     }
   }
-  res.json(db.orders.filter((o) => o.status !== 'shipped'));
+  res.json(db.orders.filter((o) => o.status !== 'shipped' && o.status !== 'cancelled'));
 });
 
 // Mark Order Fulfilled Endpoint

@@ -427,6 +427,13 @@ export const SearchShipped: React.FC<SearchShippedProps> = ({
                             Re-Shipment
                           </span>
                         )}
+                        {(order.status === 'cancelled' ||
+                          (order.dbStatus || order.shippingStatus || '').toString().trim().toLowerCase() === 'cancelled' ||
+                          (order.dbStatus || order.shippingStatus || '').toString().trim().toLowerCase() === 'canceled') && (
+                          <span className="bg-rose-100 text-rose-700 border border-rose-200 text-[9px] px-1.5 py-0.2 rounded font-bold uppercase">
+                            Cancelled
+                          </span>
+                        )}
                       </div>
                       <div className="text-[10px] text-slate-400 mt-0.5 flex items-center space-x-1">
                         <Calendar className="w-3 h-3 text-slate-400" />
