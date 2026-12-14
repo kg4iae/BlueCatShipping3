@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ShippingOrder, AppSetting, formatOrderId, HomeEvent } from '../types';
+import { ShippingOrder, AppSetting, formatOrderId, formatCombinedOrderNumbers, HomeEvent } from '../types';
 import { jsPDF } from 'jspdf';
 import { Printer, Download, X, FileText, PackageCheck, Sparkles, Tag, ExternalLink, RefreshCw, Zap, CheckCircle2, AlertCircle, Calendar, Loader2 } from 'lucide-react';
 import { printPdfToQZ, getDefaultQZPrinter } from '../lib/qzTray';
@@ -575,16 +575,22 @@ export const BatchPrintModal: React.FC<BatchPrintModalProps> = ({
         let rightY = 68;
 
         const platformName = (order.marketplace || order.company || '').trim();
+        const isCombinedOrder = Boolean(order.combinedOrderNumbers && order.combinedOrderNumbers.length > 0);
         const platformLabel = platformName
           ? (platformName.toLowerCase().includes('order') ? platformName : `${platformName} Order #`)
           : 'Order #';
-        doc.text(`${platformLabel}: ${formatOrderId(order.orderNumber)}`, 576, rightY, { align: 'right' });
+        const orderNumberDisplay = formatCombinedOrderNumbers(order);
+        doc.setFontSize(isCombinedOrder && orderNumberDisplay.length > 20 ? 9 : 10.5);
+        doc.text(`${platformLabel}: ${orderNumberDisplay}`, 576, rightY, { align: 'right' });
 
-        rightY += 13;
+        rightY += 12;
         doc.setFont('helvetica', 'normal');
         doc.setFontSize(9);
-        doc.text(`Date: ${new Date(order.orderDate).toLocaleDateString()}`, 576, rightY, { align: 'right' });
-        rightY += 13;
+        const dateLine = isCombinedOrder
+          ? `Combined (${1 + (order.combinedOrderNumbers?.length || 0)} Orders)  •  Date: ${new Date(order.orderDate).toLocaleDateString()}`
+          : `Date: ${new Date(order.orderDate).toLocaleDateString()}`;
+        doc.text(dateLine, 576, rightY, { align: 'right' });
+        rightY += 12;
         doc.text(`Box Used: ${order.boxName || 'Standard Package'}`, 576, rightY, { align: 'right' });
 
         // Divider Line
@@ -980,8 +986,13 @@ export const BatchPrintModal: React.FC<BatchPrintModalProps> = ({
                           ? ((order.marketplace || order.company)!.toLowerCase().includes('order')
                               ? (order.marketplace || order.company)
                               : `${order.marketplace || order.company} Order #`)
-                          : 'Order #'}: {formatOrderId(order.orderNumber)}
+                          : 'Order #'}: {formatCombinedOrderNumbers(order)}
                       </div>
+                      {order.combinedOrderNumbers && order.combinedOrderNumbers.length > 0 && (
+                        <div className="text-[10px] font-semibold text-violet-700">
+                          Combined Shipment ({1 + order.combinedOrderNumbers.length} Orders)
+                        </div>
+                      )}
                       <div className="text-[10px] text-slate-500">Date: {new Date(order.orderDate).toLocaleDateString()}</div>
                       <div className="text-[10px] text-slate-600 font-medium">Box Used: {order.boxName || 'Standard Package'}</div>
                     </div>

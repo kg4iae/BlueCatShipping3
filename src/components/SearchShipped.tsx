@@ -434,7 +434,28 @@ export const SearchShipped: React.FC<SearchShippedProps> = ({
                             Cancelled
                           </span>
                         )}
+                        {order.combinedOrderNumbers && order.combinedOrderNumbers.length > 0 && (
+                          <span
+                            className="bg-violet-100 text-violet-800 border border-violet-200 text-[9px] px-1.5 py-0.2 rounded font-bold uppercase"
+                            title={`Combined with: ${order.combinedOrderNumbers.map((n) => '#' + formatOrderId(n)).join(', ')}`}
+                          >
+                            Combined (+{order.combinedOrderNumbers.length})
+                          </span>
+                        )}
+                        {order.combinedIntoId && (
+                          <span
+                            className="bg-violet-50 text-violet-700 border border-violet-200 text-[9px] px-1.5 py-0.2 rounded font-bold"
+                            title={`Combined into primary Order #${formatOrderId(order.combinedIntoOrderNumber || order.combinedIntoId)}`}
+                          >
+                            Combined w/ #{formatOrderId(order.combinedIntoOrderNumber || order.combinedIntoId)}
+                          </span>
+                        )}
                       </div>
+                      {order.combinedOrderNumbers && order.combinedOrderNumbers.length > 0 && (
+                        <div className="text-[10px] font-mono text-violet-700 font-semibold mt-0.5">
+                          + {order.combinedOrderNumbers.map((n) => `#${formatOrderId(n)}`).join(', ')}
+                        </div>
+                      )}
                       <div className="text-[10px] text-slate-400 mt-0.5 flex items-center space-x-1">
                         <Calendar className="w-3 h-3 text-slate-400" />
                         <span>{new Date(order.shippingDate || order.orderDate).toLocaleDateString()}</span>
@@ -514,8 +535,15 @@ export const SearchShipped: React.FC<SearchShippedProps> = ({
                     </td>
 
                     {/* Cost */}
-                    <td className="py-3 px-3 font-bold text-emerald-600">
-                      ${(order.shippingCost || 12.50).toFixed(2)}
+                    <td className={`py-3 px-3 font-bold ${order.combinedIntoId ? 'text-slate-400' : 'text-emerald-600'}`}>
+                      ${(
+                        order.shippingCost !== undefined && order.shippingCost !== null
+                          ? Number(order.shippingCost)
+                          : (order.combinedIntoId ? 0 : 12.5)
+                      ).toFixed(2)}
+                      {order.combinedIntoId && (
+                        <div className="text-[9px] font-normal text-slate-400">Paid on primary</div>
+                      )}
                     </td>
 
                     {/* Action Buttons */}
@@ -523,9 +551,9 @@ export const SearchShipped: React.FC<SearchShippedProps> = ({
                       <div className="flex items-center justify-end space-x-2">
                         <button
                           type="button"
-                          onClick={() => downloadOrOpenPdf(`/api/orders/${order.id}/label.pdf`, `EasyPost_Label_${order.orderNumber}.pdf`, { mode: 'download' })}
+                          onClick={() => downloadOrOpenPdf(`/api/orders/${order.combinedIntoId || order.id}/label.pdf`, `EasyPost_Label_${order.combinedIntoOrderNumber || order.orderNumber}.pdf`, { mode: 'download' })}
                           className="flex items-center space-x-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer"
-                          title="Download EasyPost shipping label PDF stored in database"
+                          title={order.combinedIntoId ? 'Download shared EasyPost shipping label PDF from primary combined order' : 'Download EasyPost shipping label PDF stored in database'}
                         >
                           <Download className="w-3.5 h-3.5 text-indigo-600" />
                           <span>PDF Label</span>
@@ -533,9 +561,9 @@ export const SearchShipped: React.FC<SearchShippedProps> = ({
 
                         <button
                           type="button"
-                          onClick={() => downloadOrOpenPdf(`/api/orders/${order.id}/packing-slip.pdf`, `PackingSlip_${order.orderNumber}.pdf`, { mode: 'download' })}
+                          onClick={() => downloadOrOpenPdf(`/api/orders/${order.combinedIntoId || order.id}/packing-slip.pdf`, `PackingSlip_${order.combinedIntoOrderNumber || order.orderNumber}.pdf`, { mode: 'download' })}
                           className="flex items-center space-x-1 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300 px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer"
-                          title="Download or view Packing Slip PDF"
+                          title={order.combinedIntoId ? 'Download unified Packing Slip PDF from primary combined order' : 'Download or view Packing Slip PDF'}
                         >
                           <FileText className="w-3.5 h-3.5 text-slate-600" />
                           <span>Packing Slip</span>
@@ -550,7 +578,7 @@ export const SearchShipped: React.FC<SearchShippedProps> = ({
                           <span>Re-Ship</span>
                         </button>
 
-                        {onRefundLabel && (
+                        {onRefundLabel && !order.combinedIntoId && (
                           <button
                             type="button"
                             onClick={() => onRefundLabel(order)}

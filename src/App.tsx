@@ -13,6 +13,7 @@ import { LabelPrintDialog } from './components/LabelPrintDialog';
 import { SearchShipped } from './components/SearchShipped';
 import { ReshipModal } from './components/ReshipModal';
 import { RefundConfirmModal } from './components/RefundConfirmModal';
+import { CombineOrdersModal } from './components/CombineOrdersModal';
 import { ScanFormModal } from './components/ScanFormModal';
 import { Reports } from './components/Reports';
 import { SettingsPage } from './components/SettingsPage';
@@ -122,6 +123,7 @@ export default function App() {
   const [purchasedLabelOrder, setPurchasedLabelOrder] = useState<ShippingOrder | null>(null);
   const [reshipTargetOrder, setReshipTargetOrder] = useState<ShippingOrder | null>(null);
   const [refundConfirmOrder, setRefundConfirmOrder] = useState<ShippingOrder | null>(null);
+  const [combineOrdersSelection, setCombineOrdersSelection] = useState<ShippingOrder[] | null>(null);
 
   // Notification Toast state
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(null);
@@ -592,6 +594,55 @@ export default function App() {
     }
   };
 
+  // Combine Multiple Complete / Ready-to-Ship Orders into One Shipment
+  const handleConfirmCombine = async (payload: {
+    orderIds: string[];
+    primaryOrderId: string;
+    addressSourceOrderId: string;
+    boxId: string;
+    weightOz: number;
+  }) => {
+    const res = await fetch('/api/orders/combine', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Failed to combine selected orders.');
+    }
+    if (Array.isArray(data.orders)) {
+      setOrders(data.orders);
+    } else {
+      await refreshAllData();
+    }
+    setCombineOrdersSelection(null);
+    showToast(data.message || 'Orders combined into one shipment!', 'success');
+  };
+
+  // Uncombine / Split a Combined Shipment back into Separate Ready-to-Ship Orders
+  const handleUncombineOrder = async (order: ShippingOrder) => {
+    try {
+      const res = await fetch(`/api/orders/${order.id}/uncombine`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        showToast(data.error || 'Failed to uncombine order.', 'error');
+        return;
+      }
+      if (Array.isArray(data.orders)) {
+        setOrders(data.orders);
+      } else {
+        await refreshAllData();
+      }
+      showToast(data.message || `Order #${order.orderNumber} uncombined.`, 'success');
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to uncombine order.', 'error');
+    }
+  };
+
   // Environment Switch Handler with dedicated loading screen
   const handleToggleAppEnv = async (targetEnv: 'dev' | 'prod') => {
     if (envSwitchState?.isSwitching) return;
@@ -819,6 +870,8 @@ export default function App() {
             onToggleAppEnv={handleToggleAppEnv}
             onRerunPackagingRules={handleRerunPackagingRules}
             onRefreshRates={handleUpdateCarrierRates}
+            onOpenCombineModal={(selected) => setCombineOrdersSelection(selected)}
+            onUncombineOrder={handleUncombineOrder}
             loading={loading}
           />
         )}
@@ -897,10 +950,20 @@ export default function App() {
             setOrderDetailOrder(null);
             setRefundConfirmOrder(order);
           }}
+          onUncombineOrder={handleUncombineOrder}
           onOpenCompareRatesModal={(order) => {
             setOrderDetailOrder(null);
             setCompareRatesOrder(order);
           }}
+        />
+      )}
+
+      {combineOrdersSelection && combineOrdersSelection.length >= 2 && (
+        <CombineOrdersModal
+          orders={combineOrdersSelection}
+          packages={packages}
+          onClose={() => setCombineOrdersSelection(null)}
+          onConfirmCombine={handleConfirmCombine}
         />
       )}
 

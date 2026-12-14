@@ -21,6 +21,24 @@ export interface OrderItem {
   hs_tariff_number?: string;
 }
 
+export function formatCombinedOrderNumbers(
+  order: Pick<ShippingOrder, 'orderNumber' | 'combinedOrderNumbers'>
+): string {
+  const primary = formatOrderId(order.orderNumber);
+  const extras = (order.combinedOrderNumbers || [])
+    .map((n) => formatOrderId(n))
+    .filter((n) => n && n !== primary);
+  return extras.length > 0 ? `${primary} + ${extras.join(' + ')}` : primary;
+}
+
+export interface CombinedLinkedOrderInfo {
+  id: string;
+  orderNumber: string;
+  marketplace?: string;
+  weightOz?: number;
+  itemCount?: number;
+}
+
 export interface ShippingOrder {
   id: string;
   orderNumber: string;
@@ -36,7 +54,7 @@ export interface ShippingOrder {
   email?: string;
   orderDate: string;
   status: OrderStatus;
-  dbStatus?: string; // dbo.shipping.status field (e.g. 'Complete', 'New', 'shipped')
+  dbStatus?: string; // dbo.shipping.status field (e.g. 'Complete', 'New', 'shipped', 'Combined')
   shippingStatus?: string;
   boxId: string;
   boxName?: string;
@@ -64,6 +82,10 @@ export interface ShippingOrder {
   reshipReason?: string;
   marketplace?: string;
   marketplacenotified?: 'Pending' | 'Yes' | 'No' | string;
+  combinedIntoId?: string | null;
+  combinedIntoOrderNumber?: string;
+  combinedOrderNumbers?: string[];
+  combinedLinkedOrders?: CombinedLinkedOrderInfo[];
   createdAt?: string;
   updatedAt?: string;
   sourceTable?: string;

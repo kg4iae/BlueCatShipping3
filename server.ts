@@ -19,7 +19,7 @@ import { jsPDF } from 'jspdf';
 import { PDFDocument } from 'pdf-lib';
 import crypto from 'crypto';
 import sharp from 'sharp';
-import { ShippingOrder, PackageType, AppSetting, MonthlyReportData, OrderStatus, CarrierType, ScanFormType, OrderItem, ReturnAddress, formatOrderId, User, HomeEvent, BobbinPackagingRule, BoxDeterminationResult } from './src/types.js';
+import { ShippingOrder, PackageType, AppSetting, MonthlyReportData, OrderStatus, CarrierType, ScanFormType, OrderItem, ReturnAddress, formatOrderId, formatCombinedOrderNumbers, CombinedLinkedOrderInfo, User, HomeEvent, BobbinPackagingRule, BoxDeterminationResult } from './src/types.js';
 
 const app = express();
 const PORT = 3000;
@@ -512,6 +512,181 @@ async function markOrderFulfilledInMysql(
   }
 }
 
+interface CombinedOrderPrimarySnapshot {
+  orderDetails: string | null;
+  weightOz: number;
+  boxId: string | null;
+  recipientName: string;
+  street1: string;
+  street2: string;
+  city: string;
+  state: string;
+  zip: string;
+  country: string;
+  phone: string;
+  email: string;
+}
+
+interface CombinedOrdersMetaPayload {
+  primarySnapshot: CombinedOrderPrimarySnapshot;
+  linkedOrders: CombinedLinkedOrderInfo[];
+  combinedAt?: string;
+}
+
+function parseCombinedOrdersMeta(raw: any): CombinedOrdersMetaPayload | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && Array.isArray(parsed.linkedOrders)) {
+      return parsed as CombinedOrdersMetaPayload;
+    }
+  } catch {}
+  return null;
+}
+
+function serializeOrderItemsForDb(items: OrderItem[] | undefined | null): string | null {
+  if (!items || items.length === 0) return null;
+  return items
+    .map((i) => `${i.name}~${i.itemType || ''}~${i.color || ''}~${i.quantity}`)
+    .join('|');
+}
+
+function isOrderCompleteAndReadyToCombine(order: ShippingOrder): { ok: boolean; reason?: string } {
+  const dbStatusLower = String(order.dbStatus || order.shippingStatus || '').trim().toLowerCase();
+  if (order.status === 'shipped' || dbStatusLower === 'shipped' || Boolean(order.trackingNumber && order.trackingNumber.trim())) {
+    return { ok: false, reason: `Order #${order.orderNumber} is already shipped.` };
+  }
+  if (order.status === 'cancelled' || dbStatusLower === 'cancelled' || dbStatusLower === 'canceled') {
+    return { ok: false, reason: `Order #${order.orderNumber} is cancelled.` };
+  }
+  if (order.combinedIntoId || dbStatusLower === 'combined') {
+    return { ok: false, reason: `Order #${order.orderNumber} is already combined into another shipment.` };
+  }
+  if (order.combinedOrderNumbers && order.combinedOrderNumbers.length > 0) {
+    return { ok: false, reason: `Order #${order.orderNumber} is already a combined shipment. Uncombine it first to regroup.` };
+  }
+  if (order.status === 'address_error') {
+    return { ok: false, reason: `Order #${order.orderNumber} has an address or box validation error.` };
+  }
+  const isComplete =
+    dbStatusLower === 'complete' ||
+    dbStatusLower === 'completed' ||
+    dbStatusLower === 'ready_to_ship' ||
+    dbStatusLower === 'ready to ship';
+  if (!isComplete || order.status !== 'ready_to_ship') {
+    return {
+      ok: false,
+      reason: `Order #${order.orderNumber} is not Complete / Ready to Ship (current status: ${order.dbStatus || order.status}).`,
+    };
+  }
+  return { ok: true };
+}
+
+// Helper: Propagate shared tracking, carrier, service, $0.00 cost, and marketplacenotified='Pending'
+// to all linked secondary rows when a primary combined order is fulfilled.
+async function propagateCombinedFulfillmentInMysql(
+  pool: mysql.Pool,
+  primaryOrder: ShippingOrder,
+  tableName: string
+): Promise<string[]> {
+  const primaryNumericId = parseInt(primaryOrder.id, 10);
+  if (isNaN(primaryNumericId) || primaryNumericId <= 0) return [];
+
+  try {
+    const [secondaryRows] = await pool.execute<mysql.RowDataPacket[]>(
+      `SELECT \`Id\`, \`TransactionId\`, \`OrderNumber\`, \`receiptID\`, \`platform\`
+       FROM ${tableName}
+       WHERE \`combinedIntoId\` = ?`,
+      [primaryNumericId]
+    );
+
+    if (!secondaryRows || secondaryRows.length === 0) return [];
+
+    const trackingNumberVal = primaryOrder.trackingNumber || null;
+    const carrierVal = (primaryOrder.carrier || 'USPS').trim();
+    const serviceVal = (primaryOrder.serviceLevel || 'Priority').trim();
+    const shipDateVal = primaryOrder.shippingDate ? new Date(primaryOrder.shippingDate) : new Date();
+    const propagatedOrderNumbers: string[] = [];
+
+    for (const secRow of secondaryRows) {
+      const secId = Number(secRow.Id);
+      const secOrderNum = firstNonEmptyString(secRow.receiptID, secRow.OrderNumber) || `ORD-${secId}`;
+      const secTxId = firstNonEmptyString(secRow.TransactionId) || secOrderNum;
+
+      await pool.execute(
+        `UPDATE ${tableName} SET
+          \`status\` = 'shipped',
+          \`Fulfilled\` = IFNULL(\`Fulfilled\`, ?),
+          \`shippingDate\` = ?,
+          \`trackingNumber\` = ?,
+          \`Carrier\` = ?,
+          \`Service\` = ?,
+          \`shippingCost\` = 0,
+          \`marketplacenotified\` = 'Pending'
+         WHERE \`Id\` = ?`,
+        [shipDateVal, shipDateVal, trackingNumberVal, carrierVal, serviceVal, secId]
+      );
+
+      if (tableName === '`Shipping`') {
+        await markOrderFulfilledInMysql(pool, {
+          id: String(secId),
+          orderNumber: secOrderNum,
+          transactionId: secTxId,
+        });
+      }
+
+      propagatedOrderNumbers.push(secOrderNum);
+      console.log(
+        `[MySQL] Propagated combined shipment tracking (${trackingNumberVal}) to secondary Order #${secOrderNum} (Id=${secId}, cost=$0.00, marketplacenotified=Pending).`
+      );
+    }
+
+    return propagatedOrderNumbers;
+  } catch (err: any) {
+    console.warn(`[MySQL] Notice propagating combined fulfillment for Order #${primaryOrder.orderNumber}:`, err?.message || err);
+    return [];
+  }
+}
+
+// Helper: Resolve parent order numbers for any rows that have combinedIntoId set
+async function hydrateCombinedParentOrderNumbers(
+  pool: mysql.Pool,
+  tableName: string,
+  rows: mysql.RowDataPacket[]
+): Promise<void> {
+  const parentIds = Array.from(
+    new Set(
+      rows
+        .map((r) => (r.combinedIntoId !== null && r.combinedIntoId !== undefined ? Number(r.combinedIntoId) : NaN))
+        .filter((id) => !isNaN(id) && id > 0)
+    )
+  );
+  if (parentIds.length === 0) return;
+
+  try {
+    const placeholders = parentIds.map(() => '?').join(', ');
+    const [parentRows] = await pool.execute<mysql.RowDataPacket[]>(
+      `SELECT \`Id\`, \`receiptID\`, \`OrderNumber\` FROM ${tableName} WHERE \`Id\` IN (${placeholders})`,
+      parentIds
+    );
+    const parentMap = new Map<number, string>();
+    for (const pr of parentRows) {
+      const ordNum = firstNonEmptyString(pr.receiptID, pr.OrderNumber) || `ORD-${pr.Id}`;
+      parentMap.set(Number(pr.Id), ordNum);
+    }
+    for (const r of rows) {
+      if (r.combinedIntoId !== null && r.combinedIntoId !== undefined) {
+        const pOrd = parentMap.get(Number(r.combinedIntoId));
+        if (pOrd) {
+          r.combinedIntoOrderNumber = pOrd;
+        }
+      }
+    }
+  } catch {}
+}
+
 function hashPassword(password: string): string {
   return crypto.createHash('sha256').update((password || '') + '_salt_bluecat_2026').digest('hex');
 }
@@ -579,7 +754,8 @@ async function cloneShippingToDevTable(pool: mysql.Pool): Promise<{ success: boo
         \`OrderNumber\`, \`CreateDate\`, \`Override\`, \`Fulfilled\`,
         \`createdAt\`, \`OrderDetails\`, \`receiptID\`, \`Carrier\`, \`Service\`,
         \`trackingNumber\`, \`status\`, \`shippingCost\`, \`shippingDate\`, \`platform\`,
-        \`TotalWeight\`, \`box\`, \`easypostShipmentId\`, \`marketplacenotified\`, \`LabelData\`
+        \`TotalWeight\`, \`box\`, \`easypostShipmentId\`, \`marketplacenotified\`, \`LabelData\`,
+        \`combinedIntoId\`, \`combinedOrdersMeta\`
       )
       SELECT
         \`Id\`, \`TransactionId\`, \`Name\`, \`Street1\`, \`Street2\`, \`City\`, \`State\`, \`Zip\`, \`Country\`,
@@ -587,7 +763,8 @@ async function cloneShippingToDevTable(pool: mysql.Pool): Promise<{ success: boo
         \`OrderNumber\`, \`CreateDate\`, \`Override\`, \`Fulfilled\`,
         \`createdAt\`, \`OrderDetails\`, \`receiptID\`, \`Carrier\`, \`Service\`,
         \`trackingNumber\`, \`status\`, \`shippingCost\`, \`shippingDate\`, \`platform\`,
-        \`TotalWeight\`, \`box\`, \`easypostShipmentId\`, \`marketplacenotified\`, \`LabelData\`
+        \`TotalWeight\`, \`box\`, \`easypostShipmentId\`, \`marketplacenotified\`, \`LabelData\`,
+        \`combinedIntoId\`, \`combinedOrdersMeta\`
       FROM \`Shipping\`
     `);
 
@@ -668,6 +845,8 @@ async function ensureMssqlTables(pool: mysql.Pool): Promise<void> {
           \`easypostShipmentId\` VARCHAR(64) NULL,
           \`LabelData\` LONGBLOB NULL,
           \`marketplacenotified\` VARCHAR(50) NOT NULL DEFAULT 'No',
+          \`combinedIntoId\` INT NULL,
+          \`combinedOrdersMeta\` LONGTEXT NULL,
           PRIMARY KEY (\`Id\`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
       `);
@@ -708,6 +887,8 @@ async function ensureMssqlTables(pool: mysql.Pool): Promise<void> {
           \`easypostShipmentId\` VARCHAR(64) NULL,
           \`LabelData\` LONGBLOB NULL,
           \`marketplacenotified\` VARCHAR(50) NOT NULL DEFAULT 'No',
+          \`combinedIntoId\` INT NULL,
+          \`combinedOrdersMeta\` LONGTEXT NULL,
           PRIMARY KEY (\`Id\`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
       `);
@@ -746,6 +927,8 @@ async function ensureMssqlTables(pool: mysql.Pool): Promise<void> {
         ['easypostShipmentId', 'VARCHAR(64) NULL'],
         ['LabelData', 'LONGBLOB NULL'],
         ['marketplacenotified', "VARCHAR(50) NOT NULL DEFAULT 'No'"],
+        ['combinedIntoId', 'INT NULL'],
+        ['combinedOrdersMeta', 'LONGTEXT NULL'],
       ];
 
       for (const [col, def] of shippingColsToEnsure) {
@@ -1694,8 +1877,10 @@ async function saveOrderToMssqlPool(pool: mysql.Pool, order: ShippingOrder) {
     }
 
     // When marking an order fulfilled, also execute the exact fulfillment updates against Shipping and orderstatus
+    // and propagate shared tracking + $0.00 cost + marketplacenotified='Pending' to any combined secondary rows
     if (isFulfilled) {
       await markOrderFulfilledInMysql(pool, order);
+      await propagateCombinedFulfillmentInMysql(pool, order, tableName);
     }
 
     // Stage 2: Store LabelData binary if present
@@ -2059,6 +2244,25 @@ function mapDbRowToShippingOrder(row: any, tableName: string, externalItems?: Or
     items,
   };
 
+  const parsedCombinedMeta = parseCombinedOrdersMeta(row.combinedOrdersMeta);
+  const combinedIntoIdVal =
+    row.combinedIntoId !== null && row.combinedIntoId !== undefined && Number(row.combinedIntoId) > 0
+      ? String(row.combinedIntoId)
+      : null;
+
+  if (combinedIntoIdVal) {
+    mappedOrder.combinedIntoId = combinedIntoIdVal;
+    if (row.combinedIntoOrderNumber) {
+      mappedOrder.combinedIntoOrderNumber = String(row.combinedIntoOrderNumber);
+    }
+  }
+  if (parsedCombinedMeta && parsedCombinedMeta.linkedOrders.length > 0) {
+    mappedOrder.combinedLinkedOrders = parsedCombinedMeta.linkedOrders;
+    mappedOrder.combinedOrderNumbers = parsedCombinedMeta.linkedOrders
+      .map((l) => l.orderNumber)
+      .filter(Boolean);
+  }
+
   if (transactionIdVal) {
     mappedOrder.transactionId = transactionIdVal;
   }
@@ -2075,7 +2279,7 @@ async function fetchOrdersFromMssql(): Promise<ShippingOrder[] | null> {
     await ensureMssqlTables(pool);
     const tableName = getShippingTableName();
 
-    // 1. Fetch active unfulfilled orders (only rows that are NOT shipped and have no tracking number)
+    // 1. Fetch active unfulfilled orders (exclude shipped, cancelled, combined secondary rows, and rows with tracking)
     const [activeRows] = await pool.query<mysql.RowDataPacket[]>(`
       SELECT
         \`Id\`, \`TransactionId\`, \`Name\`, \`Street1\`, \`Street2\`, \`City\`, \`State\`, \`Zip\`, \`Country\`,
@@ -2084,11 +2288,13 @@ async function fetchOrdersFromMssql(): Promise<ShippingOrder[] | null> {
         \`createdAt\`, \`OrderDetails\`, \`receiptID\`, \`Carrier\`, \`Service\`,
         \`trackingNumber\`, \`status\`, \`shippingCost\`, \`shippingDate\`, \`platform\`,
         \`TotalWeight\`, \`box\`, \`easypostShipmentId\`, \`marketplacenotified\`,
+        \`combinedIntoId\`, \`combinedOrdersMeta\`,
         CASE WHEN \`LabelData\` IS NOT NULL AND OCTET_LENGTH(\`LabelData\`) > 0 THEN 1 ELSE 0 END AS \`hasLabel\`
       FROM ${tableName}
       WHERE \`Fulfilled\` IS NULL
-        AND (\`status\` IS NULL OR LOWER(TRIM(\`status\`)) NOT IN ('shipped', 'cancelled', 'canceled'))
+        AND (\`status\` IS NULL OR LOWER(TRIM(\`status\`)) NOT IN ('shipped', 'cancelled', 'canceled', 'combined'))
         AND (\`trackingNumber\` IS NULL OR TRIM(\`trackingNumber\`) = '')
+        AND \`combinedIntoId\` IS NULL
       ORDER BY IFNULL(\`createdAt\`, \`CreateDate\`) ASC, \`Id\` DESC
     `);
 
@@ -2136,12 +2342,14 @@ async function fetchOrdersFromMssql(): Promise<ShippingOrder[] | null> {
         \`createdAt\`, \`OrderDetails\`, \`receiptID\`, \`Carrier\`, \`Service\`,
         \`trackingNumber\`, \`status\`, \`shippingCost\`, \`shippingDate\`, \`platform\`,
         \`TotalWeight\`, \`box\`, \`easypostShipmentId\`, \`marketplacenotified\`,
+        \`combinedIntoId\`, \`combinedOrdersMeta\`,
         CASE WHEN \`LabelData\` IS NOT NULL AND OCTET_LENGTH(\`LabelData\`) > 0 THEN 1 ELSE 0 END AS \`hasLabel\`
       FROM ${tableName}
       WHERE (\`Fulfilled\` IS NOT NULL OR LOWER(TRIM(IFNULL(\`status\`, ''))) IN ('shipped', 'cancelled', 'canceled') OR (\`trackingNumber\` IS NOT NULL AND TRIM(\`trackingNumber\`) != ''))
       ORDER BY IFNULL(\`Fulfilled\`, IFNULL(\`shippingDate\`, IFNULL(\`createdAt\`, \`CreateDate\`))) DESC, \`Id\` DESC
       LIMIT 20 OFFSET 0
     `);
+    await hydrateCombinedParentOrderNumbers(pool, tableName, shippedRows);
 
     // 4. Total count of historical shipped records
     const [countRows] = await pool.query<mysql.RowDataPacket[]>(`
@@ -2211,9 +2419,9 @@ async function fetchShippedOrdersFromMssql(options: {
     if (options.search && options.search.trim()) {
       const q = `%${options.search.trim()}%`;
       whereClauses.push(
-        '(`receiptID` LIKE ? OR `OrderNumber` LIKE ? OR `Name` LIKE ? OR `trackingNumber` LIKE ? OR `City` LIKE ? OR `box` LIKE ? OR `OrderDetails` LIKE ?)'
+        '(`receiptID` LIKE ? OR `OrderNumber` LIKE ? OR `Name` LIKE ? OR `trackingNumber` LIKE ? OR `City` LIKE ? OR `box` LIKE ? OR `OrderDetails` LIKE ? OR `combinedOrdersMeta` LIKE ?)'
       );
-      params.push(q, q, q, q, q, q, q);
+      params.push(q, q, q, q, q, q, q, q);
     }
 
     const whereSql = whereClauses.join(' AND ');
@@ -2232,6 +2440,7 @@ async function fetchShippedOrdersFromMssql(options: {
         \`createdAt\`, \`OrderDetails\`, \`receiptID\`, \`Carrier\`, \`Service\`,
         \`trackingNumber\`, \`status\`, \`shippingCost\`, \`shippingDate\`, \`platform\`,
         \`TotalWeight\`, \`box\`, \`easypostShipmentId\`, \`marketplacenotified\`,
+        \`combinedIntoId\`, \`combinedOrdersMeta\`,
         CASE WHEN \`LabelData\` IS NOT NULL AND OCTET_LENGTH(\`LabelData\`) > 0 THEN 1 ELSE 0 END AS \`hasLabel\`
       FROM ${tableName}
       WHERE ${whereSql}
@@ -2239,6 +2448,7 @@ async function fetchShippedOrdersFromMssql(options: {
       LIMIT ? OFFSET ?`,
       [...params, limit, offset]
     );
+    await hydrateCombinedParentOrderNumbers(pool, tableName, rows);
 
     const orders = rows.map((row: any) => mapDbRowToShippingOrder(row, tableName));
 
@@ -4525,6 +4735,366 @@ app.post('/api/orders/update-carrier-rates', async (req, res) => {
   });
 });
 
+// Combine Multiple Complete / Ready-to-Ship Orders into One Shipment
+app.post('/api/orders/combine', async (req, res) => {
+  const { orderIds, primaryOrderId, addressSourceOrderId, boxId, weightOz } = req.body || {};
+
+  if (!Array.isArray(orderIds) || orderIds.length < 2) {
+    return res.status(400).json({ error: 'Select at least 2 Complete / Ready to Ship orders to combine.' });
+  }
+
+  const uniqueIds = Array.from(new Set(orderIds.map((id: any) => String(id).trim()).filter(Boolean)));
+  if (uniqueIds.length < 2) {
+    return res.status(400).json({ error: 'Select at least 2 distinct orders to combine.' });
+  }
+
+  const pool = await getMssqlPool();
+  const tableName = getShippingTableName();
+
+  try {
+    let selectedOrders: ShippingOrder[] = [];
+    const rawRowById = new Map<string, mysql.RowDataPacket>();
+
+    if (pool) {
+      await ensureMssqlTables(pool);
+      const placeholders = uniqueIds.map(() => '?').join(', ');
+      const [rows] = await pool.execute<mysql.RowDataPacket[]>(
+        `SELECT
+          \`Id\`, \`TransactionId\`, \`Name\`, \`Street1\`, \`Street2\`, \`City\`, \`State\`, \`Zip\`, \`Country\`,
+          \`OrderNumber\`, \`CreateDate\`, \`Override\`, \`Fulfilled\`,
+          \`address1\`, \`address2\`, \`postalCode\`, \`phone\`, \`email\`,
+          \`createdAt\`, \`OrderDetails\`, \`receiptID\`, \`Carrier\`, \`Service\`,
+          \`trackingNumber\`, \`status\`, \`shippingCost\`, \`shippingDate\`, \`platform\`,
+          \`TotalWeight\`, \`box\`, \`easypostShipmentId\`, \`marketplacenotified\`,
+          \`combinedIntoId\`, \`combinedOrdersMeta\`,
+          CASE WHEN \`LabelData\` IS NOT NULL AND OCTET_LENGTH(\`LabelData\`) > 0 THEN 1 ELSE 0 END AS \`hasLabel\`
+         FROM ${tableName}
+         WHERE CAST(\`Id\` AS CHAR) IN (${placeholders})`,
+        uniqueIds
+      );
+      for (const r of rows) {
+        rawRowById.set(String(r.Id), r);
+        selectedOrders.push(mapDbRowToShippingOrder(r, tableName));
+      }
+    } else {
+      selectedOrders = db.orders.filter((o) => uniqueIds.includes(o.id));
+    }
+
+    if (selectedOrders.length < 2) {
+      return res.status(404).json({ error: 'Could not find all selected orders in the database.' });
+    }
+
+    // Enforce status eligibility: only Complete / Ready to Ship orders can be combined
+    for (const ord of selectedOrders) {
+      const check = isOrderCompleteAndReadyToCombine(ord);
+      if (!check.ok) {
+        return res.status(400).json({ error: check.reason || `Order #${ord.orderNumber} is not eligible to combine.` });
+      }
+    }
+
+    // Resolve Primary order and Secondary order(s)
+    const primaryOrder =
+      selectedOrders.find((o) => o.id === String(primaryOrderId || '').trim()) ||
+      [...selectedOrders].sort((a, b) => new Date(a.orderDate).getTime() - new Date(b.orderDate).getTime())[0];
+
+    const secondaryOrders = selectedOrders.filter((o) => o.id !== primaryOrder.id);
+    if (secondaryOrders.length === 0) {
+      return res.status(400).json({ error: 'At least one secondary order is required to combine.' });
+    }
+
+    // Resolve chosen shipping address source (defaults to primary order)
+    const addressSource =
+      selectedOrders.find((o) => o.id === String(addressSourceOrderId || '').trim()) || primaryOrder;
+
+    // Merge line items (preserving all items across combined orders)
+    const mergedItems: OrderItem[] = [];
+    let itemCounter = 1;
+    for (const ord of [primaryOrder, ...secondaryOrders]) {
+      for (const item of ord.items || []) {
+        mergedItems.push({
+          ...item,
+          id: `combined-item-${itemCounter++}`,
+        });
+      }
+    }
+
+    // Calculate combined weight & box (allow user override from dialog, else auto-calculate)
+    const summedWeight = [primaryOrder, ...secondaryOrders].reduce((sum, o) => sum + (Number(o.weightOz) || 0), 0);
+    const finalWeightOz =
+      typeof weightOz === 'number' && !isNaN(weightOz) && weightOz > 0
+        ? Math.round(weightOz * 100) / 100
+        : Math.max(1, Math.round(summedWeight * 100) / 100);
+
+    const activeRules = db.packagingRules && db.packagingRules.length > 0 ? db.packagingRules : initialPackagingRules;
+    const packagesList = db.packages && db.packages.length > 0 ? db.packages : initialPackages;
+    const determinedBox = determineBoxForOrder(mergedItems, activeRules, packagesList);
+
+    const chosenBoxId =
+      (boxId && String(boxId).trim()) ||
+      determinedBox.boxId ||
+      primaryOrder.boxId ||
+      packagesList[0]?.id ||
+      '1';
+    const chosenPackage = packagesList.find((p) => String(p.id) === String(chosenBoxId) || p.code === chosenBoxId);
+    const chosenBoxName = chosenPackage?.name || determinedBox.boxName || primaryOrder.boxName || `Box ${chosenBoxId}`;
+
+    // Snapshot primary order's pre-combine fields for lossless Uncombine
+    const rawPrimaryRow = rawRowById.get(primaryOrder.id);
+    const primarySnapshot: CombinedOrderPrimarySnapshot = {
+      orderDetails:
+        rawPrimaryRow && rawPrimaryRow.OrderDetails !== undefined
+          ? (rawPrimaryRow.OrderDetails ? String(rawPrimaryRow.OrderDetails) : null)
+          : serializeOrderItemsForDb(primaryOrder.items),
+      weightOz: Number(primaryOrder.weightOz) || 16,
+      boxId: primaryOrder.boxId || null,
+      recipientName: primaryOrder.recipientName,
+      street1: primaryOrder.street1,
+      street2: primaryOrder.street2 || '',
+      city: primaryOrder.city,
+      state: primaryOrder.state,
+      zip: primaryOrder.zip,
+      country: primaryOrder.country || 'US',
+      phone: primaryOrder.phone || '',
+      email: primaryOrder.email || '',
+    };
+
+    const linkedOrders: CombinedLinkedOrderInfo[] = secondaryOrders.map((sec) => ({
+      id: sec.id,
+      orderNumber: sec.orderNumber,
+      marketplace: sec.marketplace || undefined,
+      weightOz: sec.weightOz,
+      itemCount: (sec.items || []).reduce((sum, it) => sum + (Number(it.quantity) || 1), 0),
+    }));
+
+    const combinedMeta: CombinedOrdersMetaPayload = {
+      primarySnapshot,
+      linkedOrders,
+      combinedAt: new Date().toISOString(),
+    };
+
+    const mergedOrderDetailsStr = serializeOrderItemsForDb(mergedItems);
+    const primaryNumericId = parseInt(primaryOrder.id, 10);
+
+    if (pool && !isNaN(primaryNumericId) && primaryNumericId > 0) {
+      // 1. Update Primary row with merged items, weight, box, chosen address, and reversible meta snapshot
+      await pool.execute(
+        `UPDATE ${tableName} SET
+          \`Name\` = ?,
+          \`Street1\` = ?,
+          \`Street2\` = ?,
+          \`address1\` = ?,
+          \`address2\` = ?,
+          \`City\` = ?,
+          \`State\` = ?,
+          \`Zip\` = ?,
+          \`postalCode\` = ?,
+          \`Country\` = ?,
+          \`phone\` = ?,
+          \`email\` = ?,
+          \`OrderDetails\` = ?,
+          \`TotalWeight\` = ?,
+          \`box\` = ?,
+          \`Override\` = 1,
+          \`combinedOrdersMeta\` = ?
+         WHERE \`Id\` = ?`,
+        [
+          addressSource.recipientName,
+          addressSource.street1,
+          addressSource.street2 || '',
+          addressSource.street1,
+          addressSource.street2 || '',
+          addressSource.city,
+          addressSource.state,
+          addressSource.zip,
+          addressSource.zip,
+          addressSource.country || 'US',
+          addressSource.phone || '',
+          addressSource.email || '',
+          mergedOrderDetailsStr,
+          finalWeightOz,
+          chosenBoxId,
+          JSON.stringify(combinedMeta),
+          primaryNumericId,
+        ]
+      );
+
+      // 2. Link each Secondary row (preserve its original receiptID, OrderNumber, platform, OrderDetails, TotalWeight)
+      for (const sec of secondaryOrders) {
+        const secNumericId = parseInt(sec.id, 10);
+        if (!isNaN(secNumericId) && secNumericId > 0) {
+          await pool.execute(
+            `UPDATE ${tableName} SET
+              \`status\` = 'Combined',
+              \`combinedIntoId\` = ?
+             WHERE \`Id\` = ?`,
+            [primaryNumericId, secNumericId]
+          );
+        }
+      }
+
+      await fetchOrdersFromMssql();
+    } else {
+      // Fallback in-memory update
+      primaryOrder.recipientName = addressSource.recipientName;
+      primaryOrder.street1 = addressSource.street1;
+      primaryOrder.street2 = addressSource.street2;
+      primaryOrder.city = addressSource.city;
+      primaryOrder.state = addressSource.state;
+      primaryOrder.zip = addressSource.zip;
+      primaryOrder.country = addressSource.country;
+      primaryOrder.phone = addressSource.phone;
+      primaryOrder.email = addressSource.email;
+      primaryOrder.items = mergedItems;
+      primaryOrder.weightOz = finalWeightOz;
+      primaryOrder.boxId = chosenBoxId;
+      primaryOrder.boxName = chosenBoxName;
+      primaryOrder.combinedLinkedOrders = linkedOrders;
+      primaryOrder.combinedOrderNumbers = linkedOrders.map((l) => l.orderNumber);
+
+      const secIds = new Set(secondaryOrders.map((s) => s.id));
+      db.orders = db.orders.filter((o) => !secIds.has(o.id));
+    }
+
+    const updatedPrimary =
+      db.orders.find((o) => o.id === primaryOrder.id) || primaryOrder;
+
+    // Auto-refresh EasyPost rate for the newly combined package weight & box
+    try {
+      if (updatedPrimary.weightOz > 0) {
+        await fetchAndApplyLiveRateForOrder(updatedPrimary, pool);
+      }
+    } catch {}
+
+    console.log(
+      `[Combine Orders] Combined ${secondaryOrders.map((s) => '#' + s.orderNumber).join(', ')} into Primary Order #${updatedPrimary.orderNumber} (${finalWeightOz} oz, ${chosenBoxName}).`
+    );
+
+    res.json({
+      success: true,
+      message: `Combined ${selectedOrders.length} orders into Order #${formatCombinedOrderNumbers(updatedPrimary)} (${finalWeightOz} oz, ${chosenBoxName}).`,
+      primaryOrder: updatedPrimary,
+      orders: db.orders,
+    });
+  } catch (err: any) {
+    console.error('[Combine Orders Error]', err);
+    res.status(500).json({ error: err?.message || 'Failed to combine selected orders.' });
+  }
+});
+
+// Uncombine / Split a Combined Order back into its original Complete / Ready-to-Ship rows
+app.post('/api/orders/:id/uncombine', async (req, res) => {
+  const { id } = req.params;
+  const pool = await getMssqlPool();
+  const tableName = getShippingTableName();
+
+  try {
+    const numericId = parseInt(id, 10);
+    if (!pool || isNaN(numericId) || numericId <= 0) {
+      return res.status(400).json({ error: 'Database connection and valid primary order ID are required to uncombine.' });
+    }
+
+    await ensureMssqlTables(pool);
+    const [rows] = await pool.execute<mysql.RowDataPacket[]>(
+      `SELECT * FROM ${tableName} WHERE \`Id\` = ? LIMIT 1`,
+      [numericId]
+    );
+    if (!rows || rows.length === 0) {
+      return res.status(404).json({ error: 'Combined order not found.' });
+    }
+
+    const row = rows[0];
+    const rawStatusLower = String(row.status || '').trim().toLowerCase();
+    const hasTracking = Boolean(row.trackingNumber && String(row.trackingNumber).trim() !== '');
+    if (row.Fulfilled || rawStatusLower === 'shipped' || hasTracking) {
+      return res.status(400).json({
+        error: 'Cannot uncombine an order that has already shipped. Refund/void the shipping label first.',
+      });
+    }
+
+    const meta = parseCombinedOrdersMeta(row.combinedOrdersMeta);
+    const [linkedRows] = await pool.execute<mysql.RowDataPacket[]>(
+      `SELECT \`Id\`, \`receiptID\`, \`OrderNumber\` FROM ${tableName} WHERE \`combinedIntoId\` = ?`,
+      [numericId]
+    );
+
+    if ((!meta || !meta.linkedOrders || meta.linkedOrders.length === 0) && (!linkedRows || linkedRows.length === 0)) {
+      return res.status(400).json({ error: 'This order is not a combined shipment.' });
+    }
+
+    // 1. Restore primary row from snapshot if present, and clear combinedOrdersMeta
+    if (meta && meta.primarySnapshot) {
+      const snap = meta.primarySnapshot;
+      await pool.execute(
+        `UPDATE ${tableName} SET
+          \`Name\` = ?,
+          \`Street1\` = ?,
+          \`Street2\` = ?,
+          \`address1\` = ?,
+          \`address2\` = ?,
+          \`City\` = ?,
+          \`State\` = ?,
+          \`Zip\` = ?,
+          \`postalCode\` = ?,
+          \`Country\` = ?,
+          \`phone\` = ?,
+          \`email\` = ?,
+          \`OrderDetails\` = ?,
+          \`TotalWeight\` = ?,
+          \`box\` = ?,
+          \`combinedOrdersMeta\` = NULL
+         WHERE \`Id\` = ?`,
+        [
+          snap.recipientName,
+          snap.street1,
+          snap.street2 || '',
+          snap.street1,
+          snap.street2 || '',
+          snap.city,
+          snap.state,
+          snap.zip,
+          snap.zip,
+          snap.country || 'US',
+          snap.phone || '',
+          snap.email || '',
+          snap.orderDetails,
+          snap.weightOz,
+          snap.boxId,
+          numericId,
+        ]
+      );
+    } else {
+      await pool.execute(
+        `UPDATE ${tableName} SET \`combinedOrdersMeta\` = NULL WHERE \`Id\` = ?`,
+        [numericId]
+      );
+    }
+
+    // 2. Restore all linked secondary rows back to Complete / Ready to Ship
+    await pool.execute(
+      `UPDATE ${tableName} SET
+        \`status\` = 'Complete',
+        \`combinedIntoId\` = NULL
+       WHERE \`combinedIntoId\` = ?`,
+      [numericId]
+    );
+
+    await fetchOrdersFromMssql();
+
+    const restoredNums = (linkedRows || []).map((r) => firstNonEmptyString(r.receiptID, r.OrderNumber) || String(r.Id));
+    const primaryOrdNum = firstNonEmptyString(row.receiptID, row.OrderNumber) || String(row.Id);
+    console.log(`[Combine Orders] Uncombined Order #${primaryOrdNum}; restored linked order(s): ${restoredNums.join(', ')}`);
+
+    res.json({
+      success: true,
+      message: `Uncombined Order #${primaryOrdNum} and restored ${restoredNums.length} separate order(s) to Ready to Ship.`,
+      orders: db.orders,
+    });
+  } catch (err: any) {
+    console.error('[Uncombine Order Error]', err);
+    res.status(500).json({ error: err?.message || 'Failed to uncombine order.' });
+  }
+});
+
 // Single Order EasyPost Label Purchase Endpoint
 app.post('/api/orders/:id/purchase-label', async (req, res) => {
   const { id } = req.params;
@@ -4571,17 +5141,22 @@ app.post('/api/orders/:id/purchase-label', async (req, res) => {
     order.LabelData = true;
     order.easypostShipmentId = result.easypostShipmentId;
 
-    // Store & sync updated order to MS SQL Server database table [dbo].[Shipping]
+    // Store & sync updated order to MySQL (and propagate shared tracking to any combined secondary rows)
     const pool = await getMssqlPool();
     if (pool) {
       await saveOrderToMssqlPool(pool, order);
     }
 
+    const combinedNote =
+      order.combinedOrderNumbers && order.combinedOrderNumbers.length > 0
+        ? ` Shared tracking propagated to combined order(s) ${order.combinedOrderNumbers.map((n) => '#' + formatOrderId(n)).join(', ')} for marketplace sync.`
+        : '';
+
     res.json({
       success: true,
       message: result.carrierNotice
-        ? `Purchased shipping label for Order #${order.orderNumber} via ${order.carrier} (${order.serviceLevel}) - $${order.shippingCost.toFixed(2)}. ${result.carrierNotice}`
-        : `Successfully purchased EasyPost shipping label for Order #${order.orderNumber}! Saved binary label to database.`,
+        ? `Purchased shipping label for Order #${order.orderNumber} via ${order.carrier} (${order.serviceLevel}) - $${order.shippingCost.toFixed(2)}. ${result.carrierNotice}${combinedNote}`
+        : `Successfully purchased EasyPost shipping label for Order #${order.orderNumber}!${combinedNote || ' Saved binary label to database.'}`,
       order,
       labelUrl: order.labelUrl,
       trackingNumber: order.trackingNumber,
@@ -4616,6 +5191,14 @@ app.post('/api/orders/:id/refund-label', async (req, res) => {
 
   if (!order) {
     return res.status(404).json({ error: 'Order not found.' });
+  }
+
+  // Guard: Secondary combined orders share the primary order's label; refund must be initiated on the primary order
+  if (order.combinedIntoId) {
+    const parentLabel = order.combinedIntoOrderNumber ? `Order #${order.combinedIntoOrderNumber}` : `Order ID ${order.combinedIntoId}`;
+    return res.status(400).json({
+      error: `This order was combined into ${parentLabel} ($0.00 postage). Please refund the label on ${parentLabel} to void postage and reset both linked orders together.`,
+    });
   }
 
   const shipmentId = order.easypostShipmentId;
@@ -4656,7 +5239,7 @@ app.post('/api/orders/:id/refund-label', async (req, res) => {
     refundNotice = 'Shipping information cleared from database (no EasyPost shipment ID was attached).';
   }
 
-  // 2. Remove shipping information from the database and return it to Completed status
+  // 2. Remove shipping information from the database and return it to Completed status (and reset any combined secondary rows)
   if (pool) {
     try {
       const numericId = parseInt(order.id, 10);
@@ -4675,6 +5258,28 @@ app.post('/api/orders/:id/refund-label', async (req, res) => {
         WHERE \`Id\` = ? OR \`receiptID\` = ? OR \`OrderNumber\` = ?`,
         [!isNaN(numericId) ? numericId : -1, order.orderNumber, order.orderNumber]
       );
+
+      if (!isNaN(numericId) && numericId > 0) {
+        const [secReset] = await pool.execute<mysql.ResultSetHeader>(
+          `UPDATE ${tableName} SET
+            \`status\` = 'Combined',
+            \`Fulfilled\` = NULL,
+            \`trackingNumber\` = '',
+            \`shippingCost\` = 0,
+            \`shippingDate\` = '1900-01-01',
+            \`Carrier\` = NULL,
+            \`Service\` = NULL,
+            \`easypostShipmentId\` = NULL,
+            \`LabelData\` = NULL,
+            \`marketplacenotified\` = 'No'
+          WHERE \`combinedIntoId\` = ?`,
+          [numericId]
+        );
+        if (secReset && secReset.affectedRows > 0) {
+          refundNotice = `${refundNotice} Reset ${secReset.affectedRows} linked combined order(s) cleanly.`.trim();
+        }
+      }
+
       console.log(`[MySQL] Successfully cleared shipping info and reset Order #${order.orderNumber} to Complete.`);
     } catch (dbErr: any) {
       console.error('[MySQL] Error resetting order status to Complete in database:', dbErr);
@@ -5092,16 +5697,22 @@ function generatePackingSlipPdfBuffer(orders: ShippingOrder[], settings: AppSett
     let rightY = 68;
 
     const platformName = (order.marketplace || order.company || '').trim();
+    const isCombinedOrder = Boolean(order.combinedOrderNumbers && order.combinedOrderNumbers.length > 0);
     const platformLabel = platformName
       ? (platformName.toLowerCase().includes('order') ? platformName : `${platformName} Order #`)
       : 'Order #';
-    doc.text(`${platformLabel}: ${formatOrderId(order.orderNumber)}`, 576, rightY, { align: 'right' });
+    const orderNumberDisplay = formatCombinedOrderNumbers(order);
+    doc.setFontSize(isCombinedOrder && orderNumberDisplay.length > 20 ? 9 : 10.5);
+    doc.text(`${platformLabel}: ${orderNumberDisplay}`, 576, rightY, { align: 'right' });
 
-    rightY += 13;
+    rightY += 12;
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(9);
-    doc.text(`Date: ${new Date(order.orderDate).toLocaleDateString()}`, 576, rightY, { align: 'right' });
-    rightY += 13;
+    const dateLine = isCombinedOrder
+      ? `Combined (${1 + (order.combinedOrderNumbers?.length || 0)} Orders)  •  Date: ${new Date(order.orderDate).toLocaleDateString()}`
+      : `Date: ${new Date(order.orderDate).toLocaleDateString()}`;
+    doc.text(dateLine, 576, rightY, { align: 'right' });
+    rightY += 12;
     doc.text(`Box Used: ${order.boxName || 'Standard Package'}`, 576, rightY, { align: 'right' });
 
     // Divider Line
@@ -5363,6 +5974,7 @@ async function recreatePackingSlipsDataFromMysql(orderIds: string[]): Promise<{ 
             \`createdAt\`, \`OrderDetails\`, \`receiptID\`, \`Carrier\`, \`Service\`,
             \`trackingNumber\`, \`status\`, \`shippingCost\`, \`shippingDate\`, \`platform\`,
             \`TotalWeight\`, \`box\`, \`easypostShipmentId\`, \`marketplacenotified\`,
+            \`combinedIntoId\`, \`combinedOrdersMeta\`,
             CASE WHEN \`LabelData\` IS NOT NULL AND OCTET_LENGTH(\`LabelData\`) > 0 THEN 1 ELSE 0 END AS \`hasLabel\`
            FROM ${tableName}
            WHERE CAST(\`Id\` AS CHAR) IN (${placeholders}) OR \`receiptID\` IN (${placeholders}) OR \`OrderNumber\` IN (${placeholders})`,
@@ -5370,6 +5982,7 @@ async function recreatePackingSlipsDataFromMysql(orderIds: string[]): Promise<{ 
         );
 
         if (rows && rows.length > 0) {
+          await hydrateCombinedParentOrderNumbers(pool, tableName, rows);
           const freshMapped = rows.map((row: any) => {
             const ordNum = firstNonEmptyString(row.receiptID, row.OrderNumber);
             const txId = firstNonEmptyString(row.TransactionId, row.TransactionID);
@@ -6874,13 +7487,36 @@ async function startServer() {
   const httpServer = http.createServer(app);
 
   if (process.env.NODE_ENV !== 'production') {
+    const disableHmr = process.env.DISABLE_HMR === 'true';
+    if (disableHmr) {
+      // Clean up any previously registered VitePWA dev service worker so stale cached HTML is never served
+      app.get('/dev-sw.js', (_req, res) => {
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(`
+self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(keys.map((key) => caches.delete(key))))
+      .then(() => self.registration.unregister())
+  );
+});
+`);
+      });
+      // Serve a safe no-op module if a stale cached index.html requests the dev SW HMR entry point
+      app.get('/@vite-plugin-pwa/pwa-entry-point-loaded', (_req, res) => {
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.send('export default function registerDevSW() {}\n');
+      });
+    }
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: {
-          server: httpServer,
-        },
+        hmr: disableHmr ? false : { server: httpServer },
+        watch: disableHmr ? null : {},
       },
       appType: 'spa',
     });

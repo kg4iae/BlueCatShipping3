@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ShippingOrder, PackageType, CarrierType, AppSetting, formatOrderId } from '../types';
+import { ShippingOrder, PackageType, CarrierType, AppSetting, formatOrderId, formatCombinedOrderNumbers } from '../types';
 import { getCountryFlag } from './Dashboard';
 import { getCalculatedRatesForOrder } from './CompareRatesModal';
 import { downloadOrOpenPdf } from '../lib/pdfDownloader';
@@ -29,6 +29,8 @@ import {
   Download,
   RefreshCw,
   Undo2,
+  Merge,
+  Split,
 } from 'lucide-react';
 
 interface OrderDetailModalProps {
@@ -40,6 +42,7 @@ interface OrderDetailModalProps {
   onOpenCompareRatesModal?: (order: ShippingOrder) => void;
   onPurchaseLabel?: (orderId: string, carrier?: CarrierType, serviceLevel?: string, rateCost?: number) => Promise<void>;
   onRefundLabel?: (order: ShippingOrder) => Promise<void>;
+  onUncombineOrder?: (order: ShippingOrder) => Promise<void>;
 }
 
 export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
@@ -51,6 +54,7 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
   onOpenCompareRatesModal,
   onPurchaseLabel,
   onRefundLabel,
+  onUncombineOrder,
 }) => {
   // Address Form States
   const [recipientName, setRecipientName] = useState(order.recipientName || '');
@@ -202,7 +206,25 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
 
           <div>
             <div className="flex items-center space-x-2 flex-wrap gap-y-1">
-              <h2 className="text-xl font-extrabold text-slate-900">Order #{formatOrderId(order.orderNumber)}</h2>
+              <h2 className="text-xl font-extrabold text-slate-900">
+                Order #{formatCombinedOrderNumbers(order)}
+              </h2>
+
+              {order.combinedOrderNumbers && order.combinedOrderNumbers.length > 0 && (
+                <span className="bg-violet-100 text-violet-800 border border-violet-300 px-2.5 py-0.5 rounded-full text-xs font-bold flex items-center space-x-1">
+                  <Merge className="w-3 h-3 text-violet-600" />
+                  <span>Combined ({1 + order.combinedOrderNumbers.length} Orders)</span>
+                </span>
+              )}
+
+              {order.combinedIntoId && (
+                <span className="bg-violet-50 text-violet-800 border border-violet-300 px-2.5 py-0.5 rounded-full text-xs font-bold flex items-center space-x-1">
+                  <Merge className="w-3 h-3 text-violet-600" />
+                  <span>
+                    Combined w/ #{formatOrderId(order.combinedIntoOrderNumber || order.combinedIntoId)} ($0.00 postage)
+                  </span>
+                </span>
+              )}
 
               {(order.dbStatus || order.shippingStatus) && (
                 <span className="bg-slate-100 text-slate-800 border border-slate-300 px-2.5 py-0.5 rounded-full text-xs font-mono font-semibold" title="dbo.shipping.status">
@@ -826,8 +848,29 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
             Cancel
           </button>
 
-          <div className="flex items-center space-x-2">
-            {(order.status === 'shipped' || order.labelUrl) && (
+          <div className="flex items-center space-x-2 flex-wrap gap-y-2">
+            {order.combinedOrderNumbers && order.combinedOrderNumbers.length > 0 && order.status !== 'shipped' && onUncombineOrder && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={async () => {
+                  setSaving(true);
+                  try {
+                    await onUncombineOrder(order);
+                    onClose();
+                  } finally {
+                    setSaving(false);
+                  }
+                }}
+                className="bg-violet-50 hover:bg-violet-100 text-violet-700 border border-violet-200 font-bold text-xs px-4 py-2.5 rounded-lg flex items-center space-x-1.5 transition-all cursor-pointer disabled:opacity-50"
+                title="Split this combined shipment back into separate Ready to Ship orders"
+              >
+                <Split className="w-4 h-4 text-violet-600" />
+                <span>Uncombine Orders</span>
+              </button>
+            )}
+
+            {(order.status === 'shipped' || order.labelUrl) && !order.combinedIntoId && (
               <button
                 type="button"
                 onClick={() => downloadOrOpenPdf(`/api/orders/${order.id}/label.pdf`, `EasyPost_Label_${order.orderNumber}.pdf`, { mode: 'download' })}
@@ -839,7 +882,7 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
               </button>
             )}
 
-            {(order.status === 'shipped' || order.trackingNumber) && onRefundLabel && (
+            {(order.status === 'shipped' || order.trackingNumber) && !order.combinedIntoId && onRefundLabel && (
               <button
                 type="button"
                 onClick={() => onRefundLabel(order)}

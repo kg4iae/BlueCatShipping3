@@ -25,6 +25,8 @@ import {
   Tag,
   Download,
   Boxes,
+  Merge,
+  Split,
 } from 'lucide-react';
 
 export function getCountryFlag(country?: string): { flag: React.ReactNode; label: string; code: string } | null {
@@ -83,6 +85,8 @@ interface DashboardProps {
   onToggleAppEnv?: (targetEnv: 'dev' | 'prod') => Promise<void>;
   onRerunPackagingRules?: () => Promise<void>;
   onRefreshRates?: () => Promise<void>;
+  onOpenCombineModal?: (ordersToCombine: ShippingOrder[]) => void;
+  onUncombineOrder?: (order: ShippingOrder) => Promise<void>;
   loading: boolean;
 }
 
@@ -104,6 +108,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
   onToggleAppEnv,
   onRerunPackagingRules,
   onRefreshRates,
+  onOpenCombineModal,
+  onUncombineOrder,
   loading,
 }) => {
   const [statusFilter, setStatusFilter] = useState<string>('all');
@@ -115,6 +121,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [isRerunningRules, setIsRerunningRules] = useState(false);
   const [isUpdatingRates, setIsUpdatingRates] = useState(false);
   const [purchasingOrderId, setPurchasingOrderId] = useState<string | null>(null);
+  const [uncombiningOrderId, setUncombiningOrderId] = useState<string | null>(null);
 
   const handleRerunRulesClick = async () => {
     if (!onRerunPackagingRules) return;
@@ -172,6 +179,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
       const q = searchQuery.toLowerCase();
       return (
         order.orderNumber.toLowerCase().includes(q) ||
+        (order.combinedOrderNumbers && order.combinedOrderNumbers.some((n) => n.toLowerCase().includes(q))) ||
         order.recipientName.toLowerCase().includes(q) ||
         (order.company && order.company.toLowerCase().includes(q)) ||
         order.city.toLowerCase().includes(q) ||
@@ -379,6 +387,26 @@ export const Dashboard: React.FC<DashboardProps> = ({
               </button>
             )}
 
+            {onOpenCombineModal && (
+              <button
+                onClick={() => {
+                  const activeSelected = orders.filter((o) => selectedOrderIds.includes(o.id));
+                  if (activeSelected.length >= 2) {
+                    onOpenCombineModal(activeSelected);
+                    setSelectedOrderIds([]);
+                  }
+                }}
+                disabled={selectedOrderIds.filter((id) => orders.some((o) => o.id === id)).length < 2 || isGenerating}
+                className="flex items-center space-x-1.5 bg-violet-600 hover:bg-violet-700 text-white px-3.5 py-2 rounded-lg text-xs font-bold shadow-sm transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                title="Combine 2 or more selected Complete / Ready to Ship orders into 1 shipment (shared tracking sent to marketplace sync for all orders)"
+              >
+                <Merge className="w-3.5 h-3.5" />
+                <span>
+                  Combine Orders ({selectedOrderIds.filter((id) => orders.some((o) => o.id === id)).length})
+                </span>
+              </button>
+            )}
+
             <button
               onClick={handleGenerateLabelsClick}
               disabled={selectedOrderIds.length === 0 || isGenerating}
@@ -528,7 +556,43 @@ export const Dashboard: React.FC<DashboardProps> = ({
                               Re-Ship
                             </span>
                           )}
+                          {order.combinedOrderNumbers && order.combinedOrderNumbers.length > 0 && (
+                            <span
+                              className="inline-flex items-center space-x-0.5 bg-violet-100 text-violet-800 border border-violet-200 text-[9px] px-1.5 py-0.2 rounded font-bold uppercase"
+                              title={`Combined with: ${order.combinedOrderNumbers.map((n) => '#' + formatOrderId(n)).join(', ')}`}
+                            >
+                              <Merge className="w-2.5 h-2.5" />
+                              <span>Combined ({1 + order.combinedOrderNumbers.length})</span>
+                            </span>
+                          )}
                         </div>
+                        {order.combinedOrderNumbers && order.combinedOrderNumbers.length > 0 && (
+                          <div className="flex items-center flex-wrap gap-1 mt-0.5">
+                            <span className="text-[10px] font-mono text-violet-700 font-semibold">
+                              + {order.combinedOrderNumbers.map((n) => `#${formatOrderId(n)}`).join(', ')}
+                            </span>
+                            {onUncombineOrder && order.status !== 'shipped' && (
+                              <button
+                                type="button"
+                                disabled={uncombiningOrderId === order.id}
+                                onClick={async (e) => {
+                                  e.stopPropagation();
+                                  setUncombiningOrderId(order.id);
+                                  try {
+                                    await onUncombineOrder(order);
+                                  } finally {
+                                    setUncombiningOrderId(null);
+                                  }
+                                }}
+                                className="inline-flex items-center space-x-0.5 text-[9px] font-sans font-bold text-slate-500 hover:text-rose-700 bg-slate-100 hover:bg-rose-50 border border-slate-200 hover:border-rose-200 px-1.5 py-0.2 rounded transition-colors cursor-pointer disabled:opacity-50"
+                                title="Split this combined shipment back into separate Ready to Ship orders"
+                              >
+                                <Split className="w-2.5 h-2.5" />
+                                <span>{uncombiningOrderId === order.id ? 'Splitting...' : 'Uncombine'}</span>
+                              </button>
+                            )}
+                          </div>
+                        )}
                         <div className="flex items-center space-x-1.5 mt-0.5">
                           <span className="text-[10px] text-slate-400 font-sans">
                             {new Date(order.orderDate).toLocaleDateString()}
