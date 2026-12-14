@@ -594,6 +594,47 @@ export default function App() {
     }
   };
 
+  const fetchJsonWithRetry = async (url: string, options: RequestInit, retries = 1): Promise<{ res: Response; data: any }> => {
+    const mergedOptions: RequestInit = {
+      credentials: 'same-origin',
+      ...options,
+      headers: {
+        Accept: 'application/json',
+        ...(options.headers || {}),
+      },
+    };
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      const res = await fetch(url, mergedOptions);
+      const rawText = await res.text();
+      const trimmed = rawText.trim();
+      const looksHtml = trimmed.startsWith('<');
+
+      if (looksHtml && (res.status === 502 || res.status === 503 || res.status === 504) && attempt < retries) {
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+        continue;
+      }
+
+      if (looksHtml || trimmed.length === 0) {
+        if (res.status === 404) {
+          throw new Error(
+            'The server did not recognize this endpoint (HTTP 404). Please refresh the page (or republish if using a shared link) and try again.'
+          );
+        }
+        throw new Error(
+          `Server returned an unexpected HTML response (HTTP ${res.status}). Please refresh the page and try again.`
+        );
+      }
+
+      try {
+        const data = JSON.parse(rawText);
+        return { res, data };
+      } catch {
+        throw new Error(`Invalid server response (HTTP ${res.status}). Please refresh the page and try again.`);
+      }
+    }
+    throw new Error('Request failed after retry. Please refresh the page and try again.');
+  };
+
   // Combine Multiple Complete / Ready-to-Ship Orders into One Shipment
   const handleConfirmCombine = async (payload: {
     orderIds: string[];
@@ -602,12 +643,11 @@ export default function App() {
     boxId: string;
     weightOz: number;
   }) => {
-    const res = await fetch('/api/orders/combine', {
+    const { res, data } = await fetchJsonWithRetry('/api/orders/combine', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
     if (!res.ok || !data.success) {
       throw new Error(data.error || 'Failed to combine selected orders.');
     }
@@ -623,11 +663,10 @@ export default function App() {
   // Uncombine / Split a Combined Shipment back into Separate Ready-to-Ship Orders
   const handleUncombineOrder = async (order: ShippingOrder) => {
     try {
-      const res = await fetch(`/api/orders/${order.id}/uncombine`, {
+      const { res, data } = await fetchJsonWithRetry(`/api/orders/${order.id}/uncombine`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
       });
-      const data = await res.json();
       if (!res.ok || !data.success) {
         showToast(data.error || 'Failed to uncombine order.', 'error');
         return;

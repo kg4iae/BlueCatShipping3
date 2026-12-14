@@ -24,7 +24,7 @@ import { ShippingOrder, PackageType, AppSetting, MonthlyReportData, OrderStatus,
 const app = express();
 const PORT = 3000;
 
-app.use(express.json());
+app.use(express.json({ limit: '10mb' }));
 
 // Helper: Determine if an order has an international destination
 const US_STATE_MAP: Record<string, string> = {
@@ -4748,10 +4748,10 @@ app.post('/api/orders/combine', async (req, res) => {
     return res.status(400).json({ error: 'Select at least 2 distinct orders to combine.' });
   }
 
-  const pool = await getMssqlPool();
   const tableName = getShippingTableName();
 
   try {
+    const pool = await getMssqlPool();
     let selectedOrders: ShippingOrder[] = [];
     const rawRowById = new Map<string, mysql.RowDataPacket>();
 
@@ -4958,10 +4958,14 @@ app.post('/api/orders/combine', async (req, res) => {
     const updatedPrimary =
       db.orders.find((o) => o.id === primaryOrder.id) || primaryOrder;
 
-    // Auto-refresh EasyPost rate for the newly combined package weight & box
+    // Auto-refresh EasyPost rate for the newly combined package weight & box (bounded timeout so HTTP response never stalls)
     try {
       if (updatedPrimary.weightOz > 0) {
-        await fetchAndApplyLiveRateForOrder(updatedPrimary, pool);
+        const rateTimeoutMs = 6000;
+        await Promise.race([
+          fetchAndApplyLiveRateForOrder(updatedPrimary, pool),
+          new Promise<void>((resolve) => setTimeout(resolve, rateTimeoutMs)),
+        ]);
       }
     } catch {}
 
@@ -4984,10 +4988,10 @@ app.post('/api/orders/combine', async (req, res) => {
 // Uncombine / Split a Combined Order back into its original Complete / Ready-to-Ship rows
 app.post('/api/orders/:id/uncombine', async (req, res) => {
   const { id } = req.params;
-  const pool = await getMssqlPool();
   const tableName = getShippingTableName();
 
   try {
+    const pool = await getMssqlPool();
     const numericId = parseInt(id, 10);
     if (!pool || isNaN(numericId) || numericId <= 0) {
       return res.status(400).json({ error: 'Database connection and valid primary order ID are required to uncombine.' });
@@ -7482,6 +7486,22 @@ async function startServer() {
         db.settings.mssqlError = String(err);
       });
   }
+
+  // Always return JSON for unmatched /api/* routes and /api/* middleware errors (never Express HTML error pages)
+  app.use('/api', (req, res) => {
+    res.status(404).json({
+      error: `API endpoint not found: ${req.method} ${req.originalUrl}`,
+    });
+  });
+
+  app.use('/api', (err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    console.error('[API Middleware Error]', err);
+    if (res.headersSent) return;
+    const statusCode = typeof err?.status === 'number' && err.status >= 400 && err.status < 600 ? err.status : 500;
+    res.status(statusCode).json({
+      error: err?.message || 'Unexpected server error while processing API request.',
+    });
+  });
 
   const listenPort = process.env.PORT || PORT || 3000;
   const httpServer = http.createServer(app);
