@@ -19,7 +19,7 @@ import { jsPDF } from 'jspdf';
 import { PDFDocument } from 'pdf-lib';
 import crypto from 'crypto';
 import sharp from 'sharp';
-import { ShippingOrder, PackageType, AppSetting, MonthlyReportData, OrderStatus, CarrierType, ScanFormType, OrderItem, ReturnAddress, formatOrderId, formatCombinedOrderNumbers, CombinedLinkedOrderInfo, User, HomeEvent, BobbinPackagingRule, BoxDeterminationResult } from './src/types.js';
+import { ShippingOrder, PackageType, AppSetting, MonthlyReportData, OrderStatus, CarrierType, ScanFormType, OrderItem, ReturnAddress, formatOrderId, formatCombinedOrderNumbers, CombinedLinkedOrderInfo, User, HomeEvent, BobbinPackagingRule, BoxDeterminationResult, InventoryWebhookResult, InventoryWebhookBatchSummary } from './src/types.js';
 
 const app = express();
 const PORT = 3000;
@@ -455,17 +455,286 @@ function getBaseOrderNumber(orderNumber: string | undefined | null): string {
   return String(orderNumber).trim().replace(/(?:-RS\d*)+$/i, '').trim();
 }
 
-// Helper: Mark an order fulfilled in `Shipping` and `orderstatus` using MySQL syntax
+// Shared Configuration keys that must stay strictly server-side (never exposed to browser JS or overwritten by UI settings)
+const SERVER_ONLY_CONFIG_KEYS = new Set<string>([
+  'automation_webhook_key',
+  'etsyClientSecret',
+  'facebookAppSecret',
+  'googleClientSecret',
+  'bambuddyApiKey',
+]);
+
+// Virtual computed settings fields that should never be persisted back as rows in MySQL `Configuration`
+const VIRTUAL_SETTINGS_KEYS = new Set<string>([
+  'inventoryWebhookKeyConfigured',
+]);
+
+function getClientSafeSettings(settings: AppSetting): Omit<AppSetting, 'appPassword' | 'mssqlPassword'> {
+  const safe: Record<string, any> = { ...settings };
+  delete safe.appPassword;
+  delete safe.mssqlPassword;
+  for (const key of SERVER_ONLY_CONFIG_KEYS) {
+    delete safe[key];
+  }
+  return safe as Omit<AppSetting, 'appPassword' | 'mssqlPassword'>;
+}
+
+function validateInventoryWebhookBaseUrl(rawUrl: string): string | null {
+  const trimmed = String(rawUrl || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    const host = parsed.hostname.toLowerCase();
+    // Block loopback, link-local metadata, and RFC1918 private networks
+    if (
+      host === 'localhost' ||
+      host === '::1' ||
+      host === '0.0.0.0' ||
+      /^127\./.test(host) ||
+      /^169\.254\./.test(host) ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+    ) {
+      return null;
+    }
+    return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+  } catch {
+    return null;
+  }
+}
+
+async function getInventoryWebhookConfig(
+  pool: mysql.Pool
+): Promise<{ inventoryAppUrl: string; webhookKey: string } | null> {
+  try {
+    const [rows] = await pool.execute<mysql.RowDataPacket[]>(
+      'SELECT `ConfigKey`, `ConfigValue` FROM `Configuration` WHERE LOWER(`ConfigKey`) IN (?, ?)',
+      ['inventory_app_url', 'automation_webhook_key']
+    );
+
+    let rawUrl = '';
+    let webhookKey = '';
+    for (const row of rows || []) {
+      const k = String(row.ConfigKey || '').trim().toLowerCase();
+      const v = String(row.ConfigValue ?? '').trim();
+      if (k === 'inventory_app_url') rawUrl = v;
+      else if (k === 'automation_webhook_key') webhookKey = v;
+    }
+
+    const inventoryAppUrl = validateInventoryWebhookBaseUrl(rawUrl);
+    if (!inventoryAppUrl || !webhookKey) {
+      console.warn(
+        `[Inventory Webhook] Skipping dispatch: missing or invalid Configuration keys (inventory_app_url=${inventoryAppUrl ? 'ok' : 'missing/invalid'}, automation_webhook_key=${webhookKey ? 'present' : 'missing'}).`
+      );
+      return null;
+    }
+
+    return { inventoryAppUrl, webhookKey };
+  } catch (err: any) {
+    console.warn('[Inventory Webhook] Failed reading shared Configuration table:', err?.message || err);
+    return null;
+  }
+}
+
+function extractWashersDeductedCount(washersDeducted: any): number {
+  if (typeof washersDeducted === 'number' && Number.isFinite(washersDeducted)) {
+    return washersDeducted;
+  }
+  if (washersDeducted && typeof washersDeducted === 'object') {
+    if (typeof washersDeducted.total === 'number' && Number.isFinite(washersDeducted.total)) {
+      return washersDeducted.total;
+    }
+    return Object.values(washersDeducted).reduce<number>((sum, val) => {
+      const n = Number(val);
+      return Number.isFinite(n) ? sum + n : sum;
+    }, 0);
+  }
+  const parsed = Number(washersDeducted);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+// Non-blocking server-side webhook to BlueCat Bobbins Inventory Management app (5s timeout)
+// Deducts PVC pipe cores & Spinolution washers at Shipped time (never filament)
+async function notifyInventoryShipmentShipped(
+  pool: mysql.Pool | null,
+  order: { id?: string | number; orderNumber?: string; receiptId?: string }
+): Promise<InventoryWebhookResult | null> {
+  if (!pool) return null;
+
+  const tableName = getShippingTableName();
+  if (tableName !== '`Shipping`') {
+    console.log(
+      `[Inventory Webhook] Skipping production inventory deduction for Order #${order.orderNumber || order.id} because app is in DEV mode (${tableName}).`
+    );
+    return { ok: false, processed: false, skipped: true, reason: 'dev_mode' };
+  }
+
+  try {
+    const config = await getInventoryWebhookConfig(pool);
+    if (!config) return null;
+
+    let shippingId = parseInt(String(order.id ?? ''), 10);
+    let receiptId = String(order.receiptId || order.orderNumber || '').trim();
+    let orderNumber = String(order.orderNumber || receiptId || '').trim();
+
+    // Resolve authoritative Shipping row identifiers from MySQL
+    try {
+      let lookupRows: mysql.RowDataPacket[] = [];
+      if (!isNaN(shippingId) && shippingId > 0) {
+        const [rows] = await pool.execute<mysql.RowDataPacket[]>(
+          'SELECT `Id`, `receiptID`, `OrderNumber` FROM `Shipping` WHERE `Id` = ? LIMIT 1',
+          [shippingId]
+        );
+        lookupRows = rows || [];
+      } else if (orderNumber) {
+        const [rows] = await pool.execute<mysql.RowDataPacket[]>(
+          'SELECT `Id`, `receiptID`, `OrderNumber` FROM `Shipping` WHERE `receiptID` = ? OR `OrderNumber` = ? ORDER BY `Id` DESC LIMIT 1',
+          [orderNumber, orderNumber]
+        );
+        lookupRows = rows || [];
+      }
+      if (lookupRows.length > 0) {
+        const row = lookupRows[0];
+        if (row.Id !== undefined && row.Id !== null) shippingId = Number(row.Id);
+        if (row.receiptID) receiptId = String(row.receiptID).trim();
+        if (row.OrderNumber) orderNumber = String(row.OrderNumber).trim();
+      }
+    } catch (lookupErr: any) {
+      console.warn('[Inventory Webhook] Could not verify Shipping row identifiers:', lookupErr?.message || lookupErr);
+    }
+
+    if (isNaN(shippingId) || shippingId <= 0) {
+      console.warn(`[Inventory Webhook] Skipping dispatch for Order #${orderNumber || 'unknown'}: missing valid numeric shipping_id.`);
+      return null;
+    }
+
+    const endpointUrl = `${config.inventoryAppUrl}/api/hooks/shipment-shipped`;
+    const controller = new AbortController();
+    const timeoutHandle = setTimeout(() => controller.abort(), 5000);
+
+    try {
+      const response = await fetch(endpointUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Inventory-Webhook-Key': config.webhookKey,
+        },
+        body: JSON.stringify({
+          shipping_id: shippingId,
+          receipt_id: receiptId || orderNumber,
+          order_number: orderNumber || receiptId,
+        }),
+        signal: controller.signal,
+      });
+
+      const rawBody = await response.text().catch(() => '');
+      let parsed: any = null;
+      try {
+        parsed = rawBody ? JSON.parse(rawBody) : null;
+      } catch {
+        parsed = null;
+      }
+
+      if (!response.ok) {
+        console.warn(
+          `[Inventory Webhook] Non-2xx response (HTTP ${response.status}) for shipping_id=${shippingId}, order=${orderNumber}. Shipping completion unaffected.`
+        );
+        return null;
+      }
+
+      if (parsed && parsed.ok === true) {
+        const result: InventoryWebhookResult = {
+          ok: true,
+          processed: Boolean(parsed.processed),
+          pvcMm: parsed.pvcMm !== undefined ? Number(parsed.pvcMm) : undefined,
+          washersDeducted: parsed.washersDeducted,
+        };
+        if (result.processed) {
+          console.log(
+            `[Inventory Webhook] Deducted PVC (${result.pvcMm ?? 0}mm) and Spinolution washers (${extractWashersDeductedCount(result.washersDeducted)}) for shipping_id=${shippingId}, order=#${orderNumber}.`
+          );
+        } else {
+          console.log(
+            `[Inventory Webhook] Webhook acknowledged (processed=false / already synced) for shipping_id=${shippingId}, order=#${orderNumber}.`
+          );
+        }
+        return result;
+      }
+
+      console.warn(
+        `[Inventory Webhook] Unexpected payload for shipping_id=${shippingId}, order=#${orderNumber}. Shipping completion unaffected.`
+      );
+      return null;
+    } finally {
+      clearTimeout(timeoutHandle);
+    }
+  } catch (err: any) {
+    const reason = err?.name === 'AbortError' ? '5-second timeout exceeded' : (err?.message || String(err));
+    console.warn(
+      `[Inventory Webhook] Unreachable or failed for Order #${order.orderNumber || order.id} (${reason}). Shipping completion unaffected; Inventory app backup DB sync will reconcile.`
+    );
+    return null;
+  }
+}
+
+function aggregateInventoryWebhookResults(
+  results: Array<InventoryWebhookResult | null | undefined>
+): InventoryWebhookBatchSummary | undefined {
+  let processedCount = 0;
+  let totalPvcMm = 0;
+  let totalWashers = 0;
+
+  for (const r of results) {
+    if (r && r.ok && r.processed) {
+      processedCount += 1;
+      if (typeof r.pvcMm === 'number' && Number.isFinite(r.pvcMm)) {
+        totalPvcMm += r.pvcMm;
+      }
+      totalWashers += extractWashersDeductedCount(r.washersDeducted);
+    }
+  }
+
+  if (processedCount === 0) return undefined;
+  return {
+    ok: true,
+    processed: true,
+    processedCount,
+    pvcMm: Math.round(totalPvcMm * 100) / 100,
+    washersDeducted: totalWashers,
+  };
+}
+
+// Helper: Mark an order fulfilled in active Shipping table and `orderstatus` using MySQL syntax
 async function markOrderFulfilledInMysql(
   pool: mysql.Pool,
-  order: { id: string; orderNumber: string; transactionId?: string; reshippedFromOrderNumber?: string }
+  order: { id: string; orderNumber: string; transactionId?: string; reshippedFromOrderNumber?: string },
+  tableName: string = getShippingTableName()
 ): Promise<void> {
   const numericId = parseInt(order.id, 10);
   if (!isNaN(numericId) && numericId > 0) {
-    await pool.execute('UPDATE Shipping SET Fulfilled = IFNULL(Fulfilled, NOW()), status = \'shipped\' WHERE Id = ?', [numericId]);
+    await pool.execute(
+      `UPDATE ${tableName}
+       SET \`status\` = 'Shipped',
+           \`Fulfilled\` = COALESCE(\`Fulfilled\`, CURRENT_TIMESTAMP),
+           \`shippingDate\` = CASE
+             WHEN \`shippingDate\` IS NULL OR \`shippingDate\` <= '1900-01-02' THEN CURRENT_TIMESTAMP
+             ELSE \`shippingDate\`
+           END
+       WHERE \`Id\` = ?`,
+      [numericId]
+    );
   } else if (order.orderNumber) {
     await pool.execute(
-      'UPDATE Shipping SET Fulfilled = IFNULL(Fulfilled, NOW()), status = \'shipped\' WHERE OrderNumber = ? OR receiptID = ?',
+      `UPDATE ${tableName}
+       SET \`status\` = 'Shipped',
+           \`Fulfilled\` = COALESCE(\`Fulfilled\`, CURRENT_TIMESTAMP),
+           \`shippingDate\` = CASE
+             WHEN \`shippingDate\` IS NULL OR \`shippingDate\` <= '1900-01-02' THEN CURRENT_TIMESTAMP
+             ELSE \`shippingDate\`
+           END
+       WHERE \`OrderNumber\` = ? OR \`receiptID\` = ?`,
       [order.orderNumber, order.orderNumber]
     );
   }
@@ -474,12 +743,15 @@ async function markOrderFulfilledInMysql(
   if (baseOrderNum && baseOrderNum !== order.orderNumber) {
     try {
       await pool.execute(
-        `UPDATE Shipping
-         SET status = 'shipped',
-             Fulfilled = IFNULL(Fulfilled, NOW()),
-             shippingDate = CASE WHEN shippingDate IS NULL OR YEAR(shippingDate) <= 1970 THEN NOW() ELSE shippingDate END
-         WHERE (OrderNumber = ? OR receiptID = ?)
-           AND (Fulfilled IS NULL OR LOWER(TRIM(IFNULL(status, ''))) != 'shipped')`,
+        `UPDATE ${tableName}
+         SET \`status\` = 'Shipped',
+             \`Fulfilled\` = COALESCE(\`Fulfilled\`, CURRENT_TIMESTAMP),
+             \`shippingDate\` = CASE
+               WHEN \`shippingDate\` IS NULL OR \`shippingDate\` <= '1900-01-02' THEN CURRENT_TIMESTAMP
+               ELSE \`shippingDate\`
+             END
+         WHERE (\`OrderNumber\` = ? OR \`receiptID\` = ?)
+           AND (\`Fulfilled\` IS NULL OR LOWER(TRIM(IFNULL(\`status\`, ''))) != 'shipped')`,
         [baseOrderNum, baseOrderNum]
       );
     } catch (baseErr: any) {
@@ -617,16 +889,19 @@ async function propagateCombinedFulfillmentInMysql(
 
       await pool.execute(
         `UPDATE ${tableName} SET
-          \`status\` = 'shipped',
-          \`Fulfilled\` = IFNULL(\`Fulfilled\`, ?),
-          \`shippingDate\` = ?,
+          \`status\` = 'Shipped',
+          \`Fulfilled\` = COALESCE(\`Fulfilled\`, CURRENT_TIMESTAMP),
+          \`shippingDate\` = CASE
+            WHEN \`shippingDate\` IS NULL OR \`shippingDate\` <= '1900-01-02' THEN CURRENT_TIMESTAMP
+            ELSE \`shippingDate\`
+          END,
           \`trackingNumber\` = ?,
           \`Carrier\` = ?,
           \`Service\` = ?,
           \`shippingCost\` = 0,
           \`marketplacenotified\` = 'Pending'
          WHERE \`Id\` = ?`,
-        [shipDateVal, shipDateVal, trackingNumberVal, carrierVal, serviceVal, secId]
+        [trackingNumberVal, carrierVal, serviceVal, secId]
       );
 
       if (tableName === '`Shipping`') {
@@ -634,7 +909,7 @@ async function propagateCombinedFulfillmentInMysql(
           id: String(secId),
           orderNumber: secOrderNum,
           transactionId: secTxId,
-        });
+        }, tableName);
       }
 
       propagatedOrderNumbers.push(secOrderNum);
@@ -1252,6 +1527,7 @@ async function saveSettingsToMssqlPool(pool: mysql.Pool, settings: AppSetting) {
     if (keys.length === 0) return;
 
     for (const key of keys) {
+      if (SERVER_ONLY_CONFIG_KEYS.has(key) || VIRTUAL_SETTINGS_KEYS.has(key)) continue;
       const rawVal = (settings as any)[key];
       const valStr = typeof rawVal === 'object' ? JSON.stringify(rawVal) : String(rawVal ?? '');
       await pool.execute(
@@ -1274,13 +1550,21 @@ async function fetchSettingsFromMssql(): Promise<Partial<AppSetting> | null> {
     const [rows] = await pool.query<mysql.RowDataPacket[]>('SELECT `ConfigKey`, `ConfigValue` FROM `Configuration`');
     if (!rows || rows.length === 0) return null;
 
-    const loadedSettings: any = {};
+    const loadedSettings: any = {
+      inventoryWebhookKeyConfigured: false,
+    };
     for (const row of rows) {
       const key = row.ConfigKey;
       let val: any = row.ConfigValue;
 
-      // Skip overwriting active MySQL connection settings with legacy MSSQL values from Configuration table
+      if (key === 'automation_webhook_key') {
+        loadedSettings.inventoryWebhookKeyConfigured = Boolean(String(val ?? '').trim());
+        continue;
+      }
+
+      // Skip server-only integration secrets & active MySQL connection settings
       if (
+        SERVER_ONLY_CONFIG_KEYS.has(key) ||
         key === 'mssqlServer' ||
         key === 'mssqlPort' ||
         key === 'mssqlDatabase' ||
@@ -1289,6 +1573,11 @@ async function fetchSettingsFromMssql(): Promise<Partial<AppSetting> | null> {
         key === 'mssqlConnected' ||
         key === 'mssqlError'
       ) {
+        continue;
+      }
+
+      if (key === 'inventory_app_url') {
+        loadedSettings.inventory_app_url = String(val ?? '').trim().replace(/\/+$/, '');
         continue;
       }
 
@@ -1730,7 +2019,7 @@ async function saveOrderToMssqlPool(pool: mysql.Pool, order: ShippingOrder) {
     if (isCancelled) {
       mysqlStatus = 'Cancelled';
     } else if (isFulfilled) {
-      mysqlStatus = 'shipped';
+      mysqlStatus = 'Shipped';
     } else if (rawOrderDbStatus) {
       mysqlStatus = rawOrderDbStatus;
     } else {
@@ -1738,7 +2027,10 @@ async function saveOrderToMssqlPool(pool: mysql.Pool, order: ShippingOrder) {
     }
 
     const shippingCostVal = order.shippingCost ?? null;
-    const shippingDateVal = order.shippingDate ? new Date(order.shippingDate) : null;
+    let shippingDateVal = order.shippingDate ? new Date(order.shippingDate) : null;
+    if (isFulfilled && (!shippingDateVal || isNaN(shippingDateVal.getTime()) || shippingDateVal.getFullYear() <= 1900)) {
+      shippingDateVal = new Date();
+    }
     const fulfilledVal = isFulfilled ? (shippingDateVal || new Date()) : null;
     const platformVal = order.marketplace || order.company || 'Web App';
     const totalWeightVal = order.weightOz || 16;
@@ -1768,7 +2060,7 @@ async function saveOrderToMssqlPool(pool: mysql.Pool, order: ShippingOrder) {
           \`Country\` = ?,
           \`OrderNumber\` = ?,
           \`Override\` = ?,
-          \`Fulfilled\` = ?,
+          \`Fulfilled\` = CASE WHEN ? = 1 THEN COALESCE(\`Fulfilled\`, CURRENT_TIMESTAMP) ELSE NULL END,
           \`address1\` = ?,
           \`address2\` = ?,
           \`postalCode\` = ?,
@@ -1781,7 +2073,11 @@ async function saveOrderToMssqlPool(pool: mysql.Pool, order: ShippingOrder) {
           \`trackingNumber\` = ?,
           \`status\` = ?,
           \`shippingCost\` = ?,
-          \`shippingDate\` = ?,
+          \`shippingDate\` = CASE
+            WHEN ? = 1 AND (\`shippingDate\` IS NULL OR \`shippingDate\` <= '1900-01-02') THEN CURRENT_TIMESTAMP
+            WHEN ? = 1 THEN COALESCE(\`shippingDate\`, ?)
+            ELSE ?
+          END,
           \`platform\` = ?,
           \`TotalWeight\` = ?,
           \`box\` = ?,
@@ -1790,10 +2086,10 @@ async function saveOrderToMssqlPool(pool: mysql.Pool, order: ShippingOrder) {
         WHERE \`Id\` = ?`,
         [
           nameVal, address1Val, address2Val, cityVal, stateVal, postalCodeVal, countryVal,
-          receiptIdVal, overrideFlagVal, fulfilledVal,
+          receiptIdVal, overrideFlagVal, isFulfilled ? 1 : 0,
           address1Val, address2Val, postalCodeVal, phoneVal, emailVal,
           orderDetailsString, receiptIdVal, carrierVal, serviceVal, trackingNumberVal,
-          mysqlStatus, shippingCostVal, shippingDateVal, platformVal,
+          mysqlStatus, shippingCostVal, isFulfilled ? 1 : 0, isFulfilled ? 1 : 0, shippingDateVal, shippingDateVal, platformVal,
           totalWeightVal, boxVal, easypostShipmentIdVal, marketplaceNotifiedVal,
           numericId,
         ]
@@ -1821,7 +2117,7 @@ async function saveOrderToMssqlPool(pool: mysql.Pool, order: ShippingOrder) {
             \`Country\` = ?,
             \`OrderNumber\` = ?,
             \`Override\` = ?,
-            \`Fulfilled\` = ?,
+            \`Fulfilled\` = CASE WHEN ? = 1 THEN COALESCE(\`Fulfilled\`, CURRENT_TIMESTAMP) ELSE NULL END,
             \`address1\` = ?,
             \`address2\` = ?,
             \`postalCode\` = ?,
@@ -1833,7 +2129,11 @@ async function saveOrderToMssqlPool(pool: mysql.Pool, order: ShippingOrder) {
             \`trackingNumber\` = ?,
             \`status\` = ?,
             \`shippingCost\` = ?,
-            \`shippingDate\` = ?,
+            \`shippingDate\` = CASE
+              WHEN ? = 1 AND (\`shippingDate\` IS NULL OR \`shippingDate\` <= '1900-01-02') THEN CURRENT_TIMESTAMP
+              WHEN ? = 1 THEN COALESCE(\`shippingDate\`, ?)
+              ELSE ?
+            END,
             \`platform\` = ?,
             \`TotalWeight\` = ?,
             \`box\` = ?,
@@ -1842,10 +2142,10 @@ async function saveOrderToMssqlPool(pool: mysql.Pool, order: ShippingOrder) {
           WHERE \`receiptID\` = ? OR \`OrderNumber\` = ?`,
           [
             nameVal, address1Val, address2Val, cityVal, stateVal, postalCodeVal, countryVal,
-            receiptIdVal, overrideFlagVal, fulfilledVal,
+            receiptIdVal, overrideFlagVal, isFulfilled ? 1 : 0,
             address1Val, address2Val, postalCodeVal, phoneVal, emailVal,
             orderDetailsString, carrierVal, serviceVal, trackingNumberVal,
-            mysqlStatus, shippingCostVal, shippingDateVal, platformVal,
+            mysqlStatus, shippingCostVal, isFulfilled ? 1 : 0, isFulfilled ? 1 : 0, shippingDateVal, shippingDateVal, platformVal,
             totalWeightVal, boxVal, easypostShipmentIdVal, marketplaceNotifiedVal,
             receiptIdVal, receiptIdVal,
           ]
@@ -1879,7 +2179,7 @@ async function saveOrderToMssqlPool(pool: mysql.Pool, order: ShippingOrder) {
     // When marking an order fulfilled, also execute the exact fulfillment updates against Shipping and orderstatus
     // and propagate shared tracking + $0.00 cost + marketplacenotified='Pending' to any combined secondary rows
     if (isFulfilled) {
-      await markOrderFulfilledInMysql(pool, order);
+      await markOrderFulfilledInMysql(pool, order, tableName);
       await propagateCombinedFulfillmentInMysql(pool, order, tableName);
     }
 
@@ -3767,9 +4067,23 @@ app.put('/api/orders/:id', async (req, res) => {
   updates.addressNotes = val.notes;
   updates.validationErrors = allErrors.length > 0 ? allErrors : undefined;
 
+  const wasShipped = current.status === 'shipped';
+  const requestedStatusLower = String(updates.status ?? updates.dbStatus ?? updates.shippingStatus ?? '').trim().toLowerCase();
+  const newlyMarkedShipped =
+    !wasShipped &&
+    (requestedStatusLower === 'shipped' ||
+      Boolean(updates.trackingNumber && String(updates.trackingNumber).trim() !== '' && !current.trackingNumber));
+
   // If order is not shipped or cancelled, update status based on validation
-  const baseStatus = updates.status ?? current.status;
-  if (baseStatus !== 'shipped' && baseStatus !== 'cancelled') {
+  const baseStatus = newlyMarkedShipped ? 'shipped' : (updates.status ?? current.status);
+  if (newlyMarkedShipped) {
+    updates.status = 'shipped';
+    updates.dbStatus = 'Shipped';
+    updates.shippingStatus = 'Shipped';
+    if (!updates.shippingDate || new Date(updates.shippingDate).getFullYear() <= 1900) {
+      updates.shippingDate = new Date().toISOString();
+    }
+  } else if (baseStatus !== 'shipped' && baseStatus !== 'cancelled') {
     if (allErrors.length === 0) {
       updates.status = 'ready_to_ship';
     } else {
@@ -3784,13 +4098,17 @@ app.put('/api/orders/:id', async (req, res) => {
   const prodIdx = db.prodOrders.findIndex((o) => o.id === id);
   if (prodIdx !== -1) db.prodOrders[prodIdx] = updatedOrder;
 
-  // Sync to MS SQL Server
+  // Sync to MySQL & trigger Inventory webhook if shipment transitioned to Shipped
   const pool = await getMssqlPool();
+  let inventoryWebhook: InventoryWebhookResult | null = null;
   if (pool) {
     await saveOrderToMssqlPool(pool, updatedOrder);
+    if (newlyMarkedShipped) {
+      inventoryWebhook = await notifyInventoryShipmentShipped(pool, updatedOrder);
+    }
   }
 
-  res.json(updatedOrder);
+  res.json(inventoryWebhook ? { ...updatedOrder, inventoryWebhook } : updatedOrder);
 });
 
 // Delete Order Endpoint
@@ -3852,12 +4170,18 @@ app.post('/api/orders/:id/fulfill', async (req, res) => {
   const order = db.orders.find((o) => o.id === id || o.orderNumber === id);
   const pool = await getMssqlPool();
 
+  let inventoryWebhook: InventoryWebhookResult | null = null;
+
   if (pool) {
     try {
       await markOrderFulfilledInMysql(pool, {
         id: order?.id || id,
         orderNumber: orderNumber || order?.orderNumber || id,
         transactionId: transactionId || (order as any)?.transactionId,
+      });
+      inventoryWebhook = await notifyInventoryShipmentShipped(pool, {
+        id: order?.id || id,
+        orderNumber: orderNumber || order?.orderNumber || id,
       });
     } catch (err: any) {
       return res.status(500).json({ error: err.message || 'Failed to mark order fulfilled in MySQL' });
@@ -3866,12 +4190,12 @@ app.post('/api/orders/:id/fulfill', async (req, res) => {
 
   if (order) {
     order.status = 'shipped';
-    order.dbStatus = 'shipped';
-    order.shippingStatus = 'shipped';
+    order.dbStatus = 'Shipped';
+    order.shippingStatus = 'Shipped';
     order.shippingDate = new Date().toISOString();
   }
 
-  res.json({ success: true, order });
+  res.json({ success: true, order, inventoryWebhook });
 });
 
 // ServiceLog Query Endpoint (MySQL LIMIT syntax)
@@ -4094,6 +4418,7 @@ app.post('/api/orders/create-labels-batch', async (req, res) => {
 
   let batchTotalCost = 0;
   const processed: ShippingOrder[] = [];
+  const webhookResults: Array<InventoryWebhookResult | null> = [];
   const errors: string[] = [];
 
   const pool = await getMssqlPool();
@@ -4110,8 +4435,8 @@ app.post('/api/orders/create-labels-batch', async (req, res) => {
       const result = await purchaseLabelWithEasyPost(order, db.settings);
 
       order.status = 'shipped';
-      order.dbStatus = 'shipped';
-      order.shippingStatus = 'shipped';
+      order.dbStatus = 'Shipped';
+      order.shippingStatus = 'Shipped';
       order.marketplacenotified = 'Pending';
       order.trackingNumber = result.trackingNumber;
       order.carrier = result.carrier;
@@ -4130,6 +4455,8 @@ app.post('/api/orders/create-labels-batch', async (req, res) => {
 
       if (pool) {
         await saveOrderToMssqlPool(pool, order);
+        const hookRes = await notifyInventoryShipmentShipped(pool, order);
+        webhookResults.push(hookRes);
       }
 
       batchTotalCost += result.cost;
@@ -4145,6 +4472,8 @@ app.post('/api/orders/create-labels-batch', async (req, res) => {
     });
   }
 
+  const inventoryWebhookSummary = aggregateInventoryWebhookResults(webhookResults);
+
   res.json({
     success: true,
     batchId: `BATCH-${Date.now()}`,
@@ -4152,6 +4481,7 @@ app.post('/api/orders/create-labels-batch', async (req, res) => {
     totalCost: Number(batchTotalCost.toFixed(2)),
     createdAt: new Date().toISOString(),
     warnings: errors.length > 0 ? errors : undefined,
+    inventoryWebhookSummary,
   });
 });
 
@@ -5127,8 +5457,8 @@ app.post('/api/orders/:id/purchase-label', async (req, res) => {
     const result = await purchaseLabelWithEasyPost(order, db.settings, carrier, serviceLevel);
 
     order.status = 'shipped';
-    order.dbStatus = 'shipped';
-    order.shippingStatus = 'shipped';
+    order.dbStatus = 'Shipped';
+    order.shippingStatus = 'Shipped';
     order.marketplacenotified = 'Pending';
     order.trackingNumber = result.trackingNumber;
     order.carrier = result.carrier;
@@ -5145,10 +5475,12 @@ app.post('/api/orders/:id/purchase-label', async (req, res) => {
     order.LabelData = true;
     order.easypostShipmentId = result.easypostShipmentId;
 
-    // Store & sync updated order to MySQL (and propagate shared tracking to any combined secondary rows)
+    // Store & sync updated order to MySQL, then notify Inventory Management app (non-blocking)
     const pool = await getMssqlPool();
+    let inventoryWebhook: InventoryWebhookResult | null = null;
     if (pool) {
       await saveOrderToMssqlPool(pool, order);
+      inventoryWebhook = await notifyInventoryShipmentShipped(pool, order);
     }
 
     const combinedNote =
@@ -5165,6 +5497,7 @@ app.post('/api/orders/:id/purchase-label', async (req, res) => {
       labelUrl: order.labelUrl,
       trackingNumber: order.trackingNumber,
       carrierNotice: result.carrierNotice,
+      inventoryWebhook,
     });
   } catch (err: any) {
     console.error('[EasyPost Purchase Error]', err);
@@ -5343,6 +5676,7 @@ app.post('/api/orders/batch-purchase-labels', async (req, res) => {
   }
 
   const processedOrders: ShippingOrder[] = [];
+  const webhookResults: Array<InventoryWebhookResult | null> = [];
   let totalCost = 0;
   const errors: string[] = [];
 
@@ -5361,8 +5695,8 @@ app.post('/api/orders/batch-purchase-labels', async (req, res) => {
       const result = await purchaseLabelWithEasyPost(order, db.settings);
 
       order.status = 'shipped';
-      order.dbStatus = 'shipped';
-      order.shippingStatus = 'shipped';
+      order.dbStatus = 'Shipped';
+      order.shippingStatus = 'Shipped';
       order.marketplacenotified = 'Pending';
       order.trackingNumber = result.trackingNumber;
       order.carrier = result.carrier;
@@ -5380,6 +5714,8 @@ app.post('/api/orders/batch-purchase-labels', async (req, res) => {
       const pool = await getMssqlPool();
       if (pool) {
         await saveOrderToMssqlPool(pool, order);
+        const hookRes = await notifyInventoryShipmentShipped(pool, order);
+        webhookResults.push(hookRes);
       }
 
       totalCost += result.cost;
@@ -5395,12 +5731,15 @@ app.post('/api/orders/batch-purchase-labels', async (req, res) => {
     });
   }
 
+  const inventoryWebhookSummary = aggregateInventoryWebhookResults(webhookResults);
+
   res.json({
     success: true,
     message: `Successfully purchased EasyPost labels for ${processedOrders.length} order(s). Saved binary data to database!`,
     processedOrders,
     totalCost: Number(totalCost.toFixed(2)),
     warnings: errors.length > 0 ? errors : undefined,
+    inventoryWebhookSummary,
   });
 });
 
@@ -6038,11 +6377,10 @@ app.post('/api/orders/recreate-packing-slips', async (req, res) => {
 
   try {
     const { orders, settings } = await recreatePackingSlipsDataFromMysql(orderIds);
-    const { appPassword, mssqlPassword, ...safeSettings } = settings;
     res.json({
       success: true,
       orders,
-      settings: safeSettings,
+      settings: getClientSafeSettings(settings),
       message: `Successfully re-created ${orders.length} packing slip(s) using the latest Packing Slip Content, Return Address, and Order Addresses from database.`,
     });
   } catch (err: any) {
@@ -7097,13 +7435,36 @@ app.get('/api/settings', async (req, res) => {
     }
   }
 
-  // Hide password hash/secret in clear response
-  const { appPassword, mssqlPassword, ...safeSettings } = db.settings;
-  res.json(safeSettings);
+  // Hide server-only secrets & passwords from browser response
+  res.json(getClientSafeSettings(db.settings));
 });
 
 app.put('/api/settings', async (req, res) => {
-  db.settings = { ...db.settings, ...req.body };
+  const sanitizedUpdates: Record<string, any> = { ...(req.body || {}) };
+  for (const secretKey of SERVER_ONLY_CONFIG_KEYS) {
+    delete sanitizedUpdates[secretKey];
+  }
+  for (const virtualKey of VIRTUAL_SETTINGS_KEYS) {
+    delete sanitizedUpdates[virtualKey];
+  }
+
+  if (sanitizedUpdates.inventory_app_url !== undefined) {
+    const rawInventoryUrl = String(sanitizedUpdates.inventory_app_url ?? '').trim().replace(/\/+$/, '');
+    if (rawInventoryUrl) {
+      const validated = validateInventoryWebhookBaseUrl(rawInventoryUrl);
+      if (!validated) {
+        return res.status(400).json({
+          success: false,
+          error: 'Invalid Inventory App URL. Please enter a valid public https:// or http:// URL.',
+        });
+      }
+      sanitizedUpdates.inventory_app_url = validated;
+    } else {
+      sanitizedUpdates.inventory_app_url = '';
+    }
+  }
+
+  db.settings = { ...db.settings, ...sanitizedUpdates };
 
   const normalized = normalizeMysqlConfig({
     server: db.settings.mssqlServer,
@@ -7145,8 +7506,7 @@ app.put('/api/settings', async (req, res) => {
     db.settings.mssqlError = testRes.success ? null : testRes.message;
   }
 
-  const { appPassword, mssqlPassword, ...safeSettings } = db.settings;
-  res.json({ success: true, settings: safeSettings });
+  res.json({ success: true, settings: getClientSafeSettings(db.settings) });
 });
 
 // Environment Switcher Endpoint (Dev `shippingdev` vs Prod `Shipping`)
@@ -7167,7 +7527,7 @@ app.post('/api/settings/environment', async (req, res) => {
     db.orders = targetEnv === 'prod' ? db.prodOrders : db.devOrders;
   }
 
-  const { appPassword, mssqlPassword, ...safeSettings } = db.settings;
+  const safeSettings = getClientSafeSettings(db.settings);
   const activeTable = getShippingTableName();
   const activeKeyType = targetEnv === 'prod' ? 'Production Key' : 'Test Key';
 

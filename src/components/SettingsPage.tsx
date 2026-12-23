@@ -84,7 +84,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   onRefreshOrders,
   initialSection,
 }) => {
-  const [activeSection, setActiveSection] = useState<'returnAddress' | 'carrierDefaults' | 'internationalCustoms' | 'qztray' | 'packingslip' | 'easypost' | 'packages' | 'packagingRules' | 'mssql' | 'security'>((initialSection as any) || 'returnAddress');
+  const [activeSection, setActiveSection] = useState<'returnAddress' | 'carrierDefaults' | 'internationalCustoms' | 'qztray' | 'packingslip' | 'easypost' | 'inventory' | 'packages' | 'packagingRules' | 'mssql' | 'security'>((initialSection as any) || 'returnAddress');
 
   // Business / FROM Address Form states
   const [companyName, setCompanyName] = useState(settings.companyName || 'BlueCat Bobbins Shipping');
@@ -131,12 +131,19 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [easyPostProdApiKey, setEasyPostProdApiKey] = useState(settings.easyPostProdApiKey || '');
   const [easyPostMode, setEasyPostMode] = useState<'test' | 'production'>(settings.easyPostMode || 'production');
   const [appEnv, setAppEnv] = useState<'dev' | 'prod'>(settings.appEnv || (settings.easyPostMode === 'test' ? 'dev' : 'prod'));
+  const [inventoryAppUrl, setInventoryAppUrl] = useState<string>(settings.inventory_app_url || '');
 
   useEffect(() => {
     if (settings.appEnv) {
       setAppEnv(settings.appEnv);
     }
   }, [settings.appEnv]);
+
+  useEffect(() => {
+    if (settings.inventory_app_url !== undefined) {
+      setInventoryAppUrl(settings.inventory_app_url || '');
+    }
+  }, [settings.inventory_app_url]);
   const normalizeHost = (s?: string) =>
     !s || /^sql\d+\.site4now\.net$/i.test(s.trim()) || s.toLowerCase().includes('sql5109')
       ? 'mysql8002.site4now.net'
@@ -541,6 +548,16 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     triggerSuccess();
   };
 
+  const handleSaveInventorySettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    const cleanedUrl = inventoryAppUrl.trim().replace(/\/+$/, '');
+    setInventoryAppUrl(cleanedUrl);
+    await onUpdateSettings({ inventory_app_url: cleanedUrl });
+    setSaving(false);
+    triggerSuccess();
+  };
+
   const handleTestMssqlConnection = async () => {
     setTestingMssql(true);
     setTestResult(null);
@@ -758,6 +775,18 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           >
             <Truck className="w-4 h-4" />
             <span>EasyPost API Key</span>
+          </button>
+
+          <button
+            onClick={() => setActiveSection('inventory')}
+            className={`w-full flex items-center space-x-3 px-3.5 py-2.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+              activeSection === 'inventory'
+                ? 'bg-indigo-600 text-white shadow-sm'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+            }`}
+          >
+            <ExternalLink className="w-4 h-4" />
+            <span>Inventory App Integration</span>
           </button>
 
           <button
@@ -2023,6 +2052,79 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   >
                     <Save className="w-4 h-4" />
                     <span>{saving ? 'Updating...' : 'Update EasyPost Config'}</span>
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
+
+          {/* SECTION 3B: INVENTORY APP INTEGRATION */}
+          {activeSection === 'inventory' && (
+            <div className="bg-white border border-slate-200 rounded-xl p-6 shadow-sm space-y-6">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 flex items-center space-x-2">
+                  <ExternalLink className="w-5 h-5 text-indigo-600" />
+                  <span>BlueCat Bobbins Inventory App Integration</span>
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Configure the shared <code className="font-mono text-indigo-700 bg-indigo-50 px-1 py-0.5 rounded">inventory_app_url</code> stored in the MySQL <code className="font-mono text-slate-700 bg-slate-100 px-1 py-0.5 rounded">Configuration</code> table. When a shipment is marked Shipped, the backend automatically notifies the Inventory app to deduct PVC pipe cores and Spinolution washers.
+                </p>
+              </div>
+
+              <div
+                className={`p-3.5 rounded-xl border text-xs flex items-center justify-between gap-3 ${
+                  settings.inventoryWebhookKeyConfigured
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                    : 'bg-amber-50 border-amber-200 text-amber-900'
+                }`}
+              >
+                <div className="flex items-center space-x-2.5">
+                  {settings.inventoryWebhookKeyConfigured ? (
+                    <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                  )}
+                  <div>
+                    <span className="font-bold">
+                      {settings.inventoryWebhookKeyConfigured
+                        ? 'Webhook Secret Configured (Server-Side Only)'
+                        : 'Webhook Secret Not Detected in Configuration Table'}
+                    </span>
+                    <p className="text-[11px] opacity-85 mt-0.5">
+                      <code className="font-mono">automation_webhook_key</code> is read directly on the server from MySQL <code className="font-mono">Configuration</code> and is never exposed to browser JavaScript.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <form onSubmit={handleSaveInventorySettings} className="space-y-4">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    Inventory App URL (<code className="font-mono text-indigo-700">inventory_app_url</code>)
+                  </label>
+                  <input
+                    type="url"
+                    value={inventoryAppUrl}
+                    onChange={(e) => setInventoryAppUrl(e.target.value)}
+                    placeholder="https://inventory.bluecatbobbins.com"
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg px-3.5 py-2.5 text-xs font-mono text-slate-800 focus:ring-2 focus:ring-indigo-500 focus:bg-white focus:outline-none"
+                  />
+                  <p className="text-[11px] text-slate-500 mt-1.5">
+                    Any trailing slash is automatically stripped on save. Webhook target:{' '}
+                    <code className="font-mono text-slate-700 bg-slate-100 px-1.5 py-0.5 rounded">
+                      {(inventoryAppUrl.trim().replace(/\/+$/, '') || 'https://inventory.bluecatbobbins.com')}/api/hooks/shipment-shipped
+                    </code>
+                  </p>
+                </div>
+
+                <div className="flex justify-end pt-2">
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs px-5 py-2.5 rounded-lg shadow-sm flex items-center space-x-2 cursor-pointer disabled:opacity-50"
+                  >
+                    <Save className="w-4 h-4" />
+                    <span>{saving ? 'Saving...' : 'Save Inventory App URL'}</span>
                   </button>
                 </div>
               </form>

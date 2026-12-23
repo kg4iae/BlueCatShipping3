@@ -125,12 +125,45 @@ export default function App() {
   const [refundConfirmOrder, setRefundConfirmOrder] = useState<ShippingOrder | null>(null);
   const [combineOrdersSelection, setCombineOrdersSelection] = useState<ShippingOrder[] | null>(null);
 
-  // Notification Toast state
-  const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(null);
+  // Notification Toast stack (supports concurrent shipping + inventory deduction confirmations)
+  const [toasts, setToasts] = useState<Array<{ id: number; message: string; type: 'success' | 'error' | 'info' }>>([]);
 
   const showToast = (message: string, type: 'success' | 'error' | 'info' = 'success') => {
-    setToast({ message, type });
-    setTimeout(() => setToast(null), 4000);
+    const id = Date.now() + Math.floor(Math.random() * 10000);
+    setToasts((prev) => [...prev.slice(-2), { id, message, type }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 5000);
+  };
+
+  const showInventoryDeductionToast = (
+    webhookResult?: {
+      ok?: boolean;
+      processed?: boolean;
+      pvcMm?: number;
+      washersDeducted?: number | Record<string, any>;
+    } | null
+  ) => {
+    if (!webhookResult || webhookResult.ok !== true || webhookResult.processed !== true) return;
+    const pvcMm = typeof webhookResult.pvcMm === 'number' && Number.isFinite(webhookResult.pvcMm)
+      ? Math.round(webhookResult.pvcMm * 100) / 100
+      : 0;
+    let washersCount = 0;
+    const rawWashers = webhookResult.washersDeducted;
+    if (typeof rawWashers === 'number' && Number.isFinite(rawWashers)) {
+      washersCount = rawWashers;
+    } else if (rawWashers && typeof rawWashers === 'object') {
+      if (typeof rawWashers.total === 'number' && Number.isFinite(rawWashers.total)) {
+        washersCount = rawWashers.total;
+      } else {
+        washersCount = Object.values(rawWashers).reduce<number>((sum, v) => {
+          const n = Number(v);
+          return Number.isFinite(n) ? sum + n : sum;
+        }, 0);
+      }
+    }
+    const washerLabel = `${washersCount} Spinolution washer${washersCount === 1 ? '' : 's'}`;
+    showToast(`Inventory updated: deducted ${pvcMm}mm PVC core & ${washerLabel}.`, 'info');
   };
 
   // Fetch live wallet balance from EasyPost
@@ -329,6 +362,7 @@ export default function App() {
         );
       }
       showToast(`Order #${updated.orderNumber} updated & saved to database!`, 'success');
+      showInventoryDeductionToast(updated.inventoryWebhook);
     } catch (err) {
       showToast('Error saving order updates to database.', 'error');
     }
@@ -432,6 +466,7 @@ export default function App() {
         // Open PDF batch printer modal
         setPrintOrders(updated);
         showToast(`Purchased ${updated.length} EasyPost label(s) & packing slip(s) ($${data.totalCost || 0} written to DB)!`, 'success');
+        showInventoryDeductionToast(data.inventoryWebhookSummary);
       }
     } catch (err: any) {
       setEasyPostError({
@@ -471,6 +506,7 @@ export default function App() {
         setPurchasedLabelOrder(data.order);
         fetchWalletBalance();
         showToast(data.message || `Purchased EasyPost label for Order #${data.order.orderNumber}!`, 'success');
+        showInventoryDeductionToast(data.inventoryWebhook);
       }
     } catch (err: any) {
       setEasyPostError({
@@ -508,6 +544,7 @@ export default function App() {
         fetchWalletBalance();
         setPrintOrders(updated);
         showToast(data.message || `Purchased EasyPost labels for ${updated.length} order(s)!`, 'success');
+        showInventoryDeductionToast(data.inventoryWebhookSummary);
       }
     } catch (err: any) {
       setEasyPostError({
@@ -762,6 +799,10 @@ export default function App() {
         body: JSON.stringify(updated),
       });
       const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error || 'Failed to save settings to database.', 'error');
+        return;
+      }
       if (data.settings) {
         setSettings(data.settings);
         showToast('Settings saved to database!', 'success');
@@ -842,26 +883,32 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col font-sans selection:bg-indigo-600 selection:text-white">
-      {/* Toast Notification Banner */}
-      {toast && (
-        <div className="fixed top-20 right-6 z-50 animate-bounce">
-          <div
-            className={`px-4 py-3 rounded-xl shadow-xl text-xs font-semibold flex items-center space-x-2 border backdrop-blur-md ${
-              toast.type === 'success'
-                ? 'bg-emerald-900/90 text-emerald-100 border-emerald-500/40'
-                : toast.type === 'error'
-                ? 'bg-rose-900/90 text-rose-100 border-rose-500/40'
-                : 'bg-indigo-900/90 text-indigo-100 border-indigo-500/40'
-            }`}
-          >
-            {toast.type === 'success' && <CheckCircle2 className="w-4 h-4 text-emerald-300" />}
-            {toast.type === 'error' && <AlertCircle className="w-4 h-4 text-rose-300" />}
-            {toast.type === 'info' && <Info className="w-4 h-4 text-indigo-300" />}
-            <span>{toast.message}</span>
-            <button onClick={() => setToast(null)} className="ml-2 hover:opacity-80 cursor-pointer">
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
+      {/* Toast Notification Banners */}
+      {toasts.length > 0 && (
+        <div className="fixed top-20 right-6 z-50 flex flex-col items-end space-y-2 max-w-md">
+          {toasts.map((t) => (
+            <div
+              key={t.id}
+              className={`px-4 py-3 rounded-xl shadow-xl text-xs font-semibold flex items-center space-x-2 border backdrop-blur-md ${
+                t.type === 'success'
+                  ? 'bg-emerald-900/90 text-emerald-100 border-emerald-500/40'
+                  : t.type === 'error'
+                  ? 'bg-rose-900/90 text-rose-100 border-rose-500/40'
+                  : 'bg-indigo-900/90 text-indigo-100 border-indigo-500/40'
+              }`}
+            >
+              {t.type === 'success' && <CheckCircle2 className="w-4 h-4 text-emerald-300 shrink-0" />}
+              {t.type === 'error' && <AlertCircle className="w-4 h-4 text-rose-300 shrink-0" />}
+              {t.type === 'info' && <Info className="w-4 h-4 text-indigo-300 shrink-0" />}
+              <span>{t.message}</span>
+              <button
+                onClick={() => setToasts((prev) => prev.filter((item) => item.id !== t.id))}
+                className="ml-2 hover:opacity-80 cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ))}
         </div>
       )}
 

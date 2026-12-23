@@ -180,6 +180,8 @@ export interface AppSetting {
   qzPrinterPackingSlip?: string;
   qzAutoPrintOnPurchase?: boolean;
   qzSilentPrinting?: boolean;
+  inventory_app_url?: string;
+  inventoryWebhookKeyConfigured?: boolean;
 }
 
 export interface BatchLabelResult {
@@ -266,3 +268,21 @@ export interface User {
   createdAt?: string;
   lastLoginAt?: string;
 }
+
+export interface InventoryWebhookResult {
+  ok: boolean;
+  processed: boolean;
+  pvcMm?: number;
+  washersDeducted?: number | Record<string, any>;
+  skipped?: boolean;
+  reason?: string;
+}
+
+export interface InventoryWebhookBatchSummary {
+  ok: boolean;
+  processed: boolean;
+  processedCount: number;
+  pvcMm: number;
+  washersDeducted: number;
+}
+
